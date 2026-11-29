@@ -34,6 +34,9 @@ static void ach_tally(unsigned long ts, bool valid_ts, bool listened,
                       unsigned secs, const char *artist, const char *title);
 #define ACH_HOOK(ts, valid_ts, listened, secs, artist, title) \
     ach_tally(ts, valid_ts, listened, secs, artist, title)
+/* every line's time (plays too: coverage), see wrapped_core.h */
+static void ach_time(unsigned long ts, bool valid_ts, unsigned secs, bool played);
+#define ACH_TIME(ts, valid_ts, secs, played) ach_time(ts, valid_ts, secs, played)
 
 #include "wrapped_core.h"
 #include "achievements_core.h"

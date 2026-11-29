@@ -222,6 +222,14 @@ static void bf_cross(int m, long v, unsigned long ts)
     bf_next[m] = nxt;
 }
 
+/* most minutes in one day as a day can show it: 23h 59m at most unless
+ * every one of its minutes had music (cov_*, wrapped_core.h: then 1,440) */
+static long at_day_mins_capped(void)
+{
+    long m = (long)(at_day_secs_max / 60);
+    return m > 1439 ? 1439 : m;
+}
+
 static void at_reset(void)
 {
     bf_reset();
@@ -260,6 +268,41 @@ static void at_week_add(long wk, unsigned secs)
         at_weeks[at_week_n].secs = secs;
         at_week_n++;
     }
+}
+
+/* the time of a line that is not a play (via ACH_TIME): the day and week
+ * tallies, which ach_tally keeps for plays */
+static void ach_time(unsigned long ts, bool valid_ts, unsigned secs, bool played)
+{
+    if (!valid_ts || played || !secs)
+        return;
+    long day = (long)(ts / 86400UL);
+    if (day != at_cur_day) {
+        at_cur_day = day;
+        at_day_secs = 0;
+        at_daytrk_n = 0;
+    }
+    at_day_secs += secs;
+    if (at_day_secs > at_day_secs_max) at_day_secs_max = at_day_secs;
+    at_week_add((day - 4) / 7, secs);
+    if (filter_year != 0)
+        return;
+    unsigned after = at_week_secs_of((day - 4) / 7);
+    unsigned before = after - secs;
+    if (before < (unsigned)SUPER_WEEK_SECS && after >= (unsigned)SUPER_WEEK_SECS)
+        bf_sup++;
+    if (before < (unsigned)ULTRA_WEEK_SECS && after >= (unsigned)ULTRA_WEEK_SECS)
+        bf_ult++;
+    if (before < (unsigned)WEEK_ACTIVE_SECS && after >= (unsigned)WEEK_ACTIVE_SECS)
+        bf_act++;
+    if ((long)(after / 60) > bf_wk_max)
+        bf_wk_max = after / 60;
+    bf_cross(AM_MINUTES, total_seconds / 60, ts);
+    bf_cross(AM_DAY_MINS, at_day_mins_capped(), ts);
+    bf_cross(AM_WEEK_MINS, bf_wk_max, ts);
+    bf_cross(AM_SUPERWEEKS, bf_sup, ts);
+    bf_cross(AM_ULTRAWEEKS, bf_ult, ts);
+    bf_cross(AM_ACTIVE_WEEKS, bf_act, ts);
 }
 
 /* receives every counted log entry (via ACH_HOOK in the parsers), AFTER
@@ -387,7 +430,7 @@ static void ach_tally(unsigned long ts, bool valid_ts, bool listened,
                 break;
             }
         bf_cross(AM_DAY_PLAYS, bf_day_max, ts);
-        bf_cross(AM_DAY_MINS, at_day_secs_max / 60, ts);
+        bf_cross(AM_DAY_MINS, at_day_mins_capped(), ts);
         bf_cross(AM_TRACK_DAY, at_trackday_max, ts);
         bf_cross(AM_WEEK_MINS, bf_wk_max, ts);
         bf_cross(AM_SUPERWEEKS, bf_sup, ts);
@@ -525,7 +568,10 @@ static void ach_eval(void)
     for (int i = 0; i < day_n; i++)
         if (days[i].count > dp) dp = days[i].count;
     am_val[AM_DAY_PLAYS] = dp;
-    am_val[AM_DAY_MINS]  = at_day_secs_max / 60;
+    cov_finish();
+    am_val[AM_DAY_MINS]  = cov_full ? 1440 : at_day_mins_capped();
+    if (cov_full && filter_year == 0)    /* earned at the end of that day */
+        bf_cross(AM_DAY_MINS, 1440, (unsigned long)(cov_first_full + 1) * 86400UL - 1);
     am_val[AM_TRACK_DAY] = at_trackday_max;
     am_val[AM_SKIP_RUN]  = at_skip_run_max;
     am_val[AM_PLAY_RUN]  = at_play_run_max;

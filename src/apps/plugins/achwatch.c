@@ -41,6 +41,9 @@ static void ach_tally(unsigned long ts, bool valid_ts, bool listened,
                       unsigned secs, const char *artist, const char *title);
 #define ACH_HOOK(ts, valid_ts, listened, secs, artist, title) \
     ach_tally(ts, valid_ts, listened, secs, artist, title)
+/* every line's time (plays too: coverage), see wrapped_core.h */
+static void ach_time(unsigned long ts, bool valid_ts, unsigned secs, bool played);
+#define ACH_TIME(ts, valid_ts, secs, played) ach_time(ts, valid_ts, secs, played)
 
 #include "wrapped_core.h"
 #include "achievements_core.h"
@@ -195,7 +198,7 @@ static void process_track(const struct pend *t)
 
     char artist[NAME_MAX_LEN], title[NAME_MAX_LEN], album[NAME_MAX_LEN];
     bool have_album = resolve_meta(t->path, artist, title, album);
-    unsigned elapsed = (unsigned)(t->el_ms / 1000);
+    unsigned elapsed = tm_credit(t->ts, t->ts >= MIN_VALID_TS, t->el_ms);
     bool listened = (t->len_ms == 0) || (t->el_ms * 2 >= t->len_ms)
                                      || (t->el_ms >= 240000UL);
     bool valid_ts = (t->ts >= MIN_VALID_TS);
@@ -223,6 +226,9 @@ static void process_track(const struct pend *t)
         if (valid_ts)
             tally_time(t->ts, elapsed);
         ach_tally(t->ts, valid_ts, true, elapsed, artist, title);
+        if (valid_ts)
+            cov_mark(t->ts, elapsed);
+        ach_time(t->ts, valid_ts, elapsed, true);
 
         /* live week-tier crossings: the badges are one-time, but the
          * week ladder celebrates every week you climb it. Baseline is
@@ -238,13 +244,21 @@ static void process_track(const struct pend *t)
                 ach_toast(wt_name[t1], t1 - 1, "THIS WEEK");
             }
         }
-    } else if (t->el_ms >= 5000) {
-        total_skips++;
-        struct agg *a = htable_get(&t_track, title);
-        if (a) a->skips++;
-        ach_tally(t->ts, valid_ts, false, 0, artist, title);
     } else {
-        return;                   /* browsing tap: no stats, no toast */
+        if (t->el_ms >= 5000) {
+            total_skips++;
+            struct agg *a = htable_get(&t_track, title);
+            if (a) a->skips++;
+            ach_tally(t->ts, valid_ts, false, 0, artist, title);
+        }
+        /* not a play, but music was playing: its time counts */
+        tm_add_unplayed(t->ts, valid_ts, elapsed, artist, title,
+                        have_album ? album : artist);
+        if (valid_ts)
+            cov_mark(t->ts, elapsed);
+        ach_time(t->ts, valid_ts, elapsed, false);
+        if (t->el_ms < 5000)
+            return;               /* browsing tap: its time, no toast */
     }
 
     milestone_check(prev_plays, prev_mins);

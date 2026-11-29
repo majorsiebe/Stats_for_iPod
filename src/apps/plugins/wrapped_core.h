@@ -56,6 +56,7 @@ static int      cheat_live = -1;       /* this crunch: -1 no verdict, 0 clean,
 
 #define COL_CHEAT     LCD_RGBPACK( 90,225,105)
 #define COL_CHEAT_HI  LCD_RGBPACK(200,255,210)
+#define COL_FULL_DAY  LCD_RGBPACK(220, 20, 60)   /* crimson: all 1,440 minutes */
 
 /* reject bogus timestamps from a never-set RTC (those land in the year 2000) */
 #define MIN_VALID_TS   1104537600UL    /* 2005-01-01 00:00 UTC */
@@ -151,6 +152,11 @@ static inline int wheel_steps(void)
 #ifndef ACH_HOOK
 #define ACH_HOOK(ts, valid_ts, listened, secs, artist, title) do { } while (0)
 #endif
+/* every line's listening time, played or not (badge day/week tallies and
+ * the music-in-every-minute check). No-op otherwise. */
+#ifndef ACH_TIME
+#define ACH_TIME(ts, valid_ts, secs, played) do { } while (0)
+#endif
 
 struct agg {
     int            count;    /* listened plays (rating L) */
@@ -175,6 +181,7 @@ struct daycount {
     long     day;    /* unix-day index = ts / 86400 */
     int      count;
     unsigned secs;   /* listened seconds that day (heatmap fuel) */
+    unsigned char full;  /* music in every one of its 1,440 minutes */
 };
 
 struct htable {
@@ -245,6 +252,24 @@ static bool htable_init(struct htable *t, int cap)
     return true;
 }
 
+/* find existing only: never mints an entry */
+static struct agg * __attribute__((unused)) htable_find(struct htable *t, const char *name)
+{
+    if (!t->slots)
+        return NULL;
+    char key[NAME_MAX_LEN];
+    rb->strlcpy(key, name, NAME_MAX_LEN);
+    unsigned h = hash_str(key);
+    int i = (int)(h & t->mask);
+    while (t->slots[i]) {
+        struct agg *a = &t->items[t->slots[i] - 1];
+        if (rb->strcmp(a->name, key) == 0)
+            return a;
+        i = (i + 1) & t->mask;
+    }
+    return NULL;
+}
+
 /* find existing or create; returns NULL only if table is full */
 static struct agg *htable_get(struct htable *t, const char *name)
 {
@@ -289,6 +314,7 @@ static void day_add(long day, unsigned secs)
         days[day_n].day = day;
         days[day_n].count = 1;
         days[day_n].secs = secs;
+        days[day_n].full = 0;
         day_n++;
     }
 }
@@ -683,6 +709,147 @@ static void tally_time(unsigned long ts, unsigned secs)
         if (wi >= n_weeks) wi = n_weeks - 1;
         week_secs[wi] += secs;
     }
+}
+
+/* ---- listening time = clock time while music plays (2026-11-29) ----
+ * The log's elapsed stops ~0.4 s short of a song's real end and whole
+ * seconds dropped the rest, so a nonstop day could never add up to one.
+ * A song that starts within TM_B2B_MS of the previous line's end gets
+ * the clock time between the two lines; otherwise its own elapsed.
+ * Milliseconds carry from line to line. Runs over every line in log
+ * order (filtered or not), so the chain never skips one. */
+#define TM_B2B_MS 3000L
+static unsigned long tm_prev_ts;   /* end stamp of the previous line */
+static unsigned      tm_carry_ms;
+
+static void __attribute__((unused)) tm_reset(void)
+{
+    tm_prev_ts = 0;
+    tm_carry_ms = 0;
+}
+
+static unsigned __attribute__((unused)) tm_credit(unsigned long ts, bool valid_ts,
+                                                   unsigned long el_ms)
+{
+    unsigned long ms = el_ms;
+    if (valid_ts && tm_prev_ts && ts >= tm_prev_ts
+        && ts - tm_prev_ts <= el_ms / 1000UL + TM_B2B_MS / 1000 + 1) {
+        long gap = (long)((ts - tm_prev_ts) * 1000UL) - (long)el_ms;
+        if (gap >= -TM_B2B_MS && gap <= TM_B2B_MS)
+            ms = (ts - tm_prev_ts) * 1000UL;
+    }
+    tm_prev_ts = valid_ts ? ts : 0;
+    ms += tm_carry_ms;
+    tm_carry_ms = (unsigned)(ms % 1000UL);
+    return (unsigned)(ms / 1000UL);
+}
+
+/* time of a line that is not a play: the totals, the day and week it
+ * ended in, and its song/artist/album only where they already exist (a
+ * skip or tap must never mint an artist, an album or an active day) */
+static void __attribute__((unused)) tm_add_unplayed(unsigned long ts, bool valid_ts,
+        unsigned secs, const char *artist, const char *title, const char *album_key)
+{
+    if (!secs)
+        return;
+    total_seconds += secs;
+    struct agg *a;
+    if ((a = htable_find(&t_artist, artist)))   a->seconds += secs;
+    if ((a = htable_find(&t_track, title)))     a->seconds += secs;
+    if ((a = htable_find(&t_album, album_key))) a->seconds += secs;
+    if (!valid_ts)
+        return;
+    long day = (long)(ts / 86400UL);
+    for (int i = day_n - 1; i >= 0; i--)          /* tail first, like day_add */
+        if (days[i].day == day) { days[i].secs += secs; break; }
+    long rel = day - display_day0;
+    if (rel >= 0 && rel < 7L * N_WEEKS) {
+        int wi = (int)(rel / 7);
+        if (wi >= n_weeks) wi = n_weeks - 1;
+        week_secs[wi] += secs;
+    }
+}
+
+/* ---- music in every minute (2026-11-29) ----
+ * A day counts as all 1,440 minutes when every one of its minutes had
+ * music in it, so a reboot or any gap under a minute never costs the day:
+ * Midnight to Midnight, and the heatmap shows such a day as 24h 00m. Two
+ * bitmaps: a line ending on day D can still reach back into D-1 (the song
+ * that crossed midnight). */
+static long          cov_day = -1;          /* the day in cov_bits[1] */
+static unsigned char cov_bits[2][180];      /* [0] = cov_day - 1 */
+static bool          cov_full;              /* some day was full */
+static long          cov_first_full = -1;   /* the earliest full day */
+
+static void __attribute__((unused)) cov_reset(void)
+{
+    cov_day = -1;
+    cov_full = false;
+    cov_first_full = -1;
+    rb->memset(cov_bits, 0, sizeof(cov_bits));
+}
+
+static void __attribute__((unused)) cov_check(int k, long day)
+{
+    if (day < 0)
+        return;
+    for (int i = 0; i < 180; i++)
+        if (cov_bits[k][i] != 0xFF)
+            return;
+    cov_full = true;
+    if (cov_first_full < 0 || day < cov_first_full)
+        cov_first_full = day;
+    for (int i = day_n - 1; i >= 0; i--)
+        if (days[i].day == day) { days[i].full = 1; break; }
+}
+
+static void __attribute__((unused)) cov_mark(unsigned long end, unsigned secs)
+{
+    long day = (long)(end / 86400UL);
+    if (day != cov_day) {
+        if (cov_day >= 0)
+            cov_check(0, cov_day - 1);     /* nothing reaches back two days */
+        if (cov_day >= 0 && day == cov_day + 1) {
+            rb->memcpy(cov_bits[0], cov_bits[1], sizeof(cov_bits[0]));
+        } else {
+            if (cov_day >= 0)
+                cov_check(1, cov_day);
+            rb->memset(cov_bits[0], 0, sizeof(cov_bits[0]));
+        }
+        rb->memset(cov_bits[1], 0, sizeof(cov_bits[1]));
+        cov_day = day;
+    }
+    if (!secs)
+        return;
+    if (secs > 86400U)
+        secs = 86400U;
+    unsigned long m1 = (end - 1) / 60UL;
+    for (unsigned long m = (end - secs) / 60UL; m <= m1; m++) {
+        long d = (long)(m / 1440UL);
+        int k = (d == cov_day) ? 1 : (d == cov_day - 1) ? 0 : -1;
+        if (k >= 0) {
+            unsigned mi = (unsigned)(m % 1440UL);
+            cov_bits[k][mi >> 3] |= (unsigned char)(1u << (mi & 7));
+        }
+    }
+}
+
+/* days still open at the end of a crunch: a complete one counts too */
+static void __attribute__((unused)) cov_finish(void)
+{
+    if (cov_day < 0)
+        return;
+    cov_check(0, cov_day - 1);
+    cov_check(1, cov_day);
+}
+
+/* a day's time as the heatmap shows it: never more than 24h, and 24h
+ * only when every one of its minutes had music */
+static unsigned __attribute__((unused)) day_shown_secs(const struct daycount *d)
+{
+    if (d->full)
+        return 86400U;
+    return d->secs > 86399U ? 86399U : d->secs;
 }
 
 /* read whole log, build aggregates. returns number of data lines, -1 on error */
@@ -1125,6 +1292,8 @@ static long playback_parse(void)
     if (!lrd_open_playback())
         return -1;
     pardons_load();
+    tm_reset();
+    cov_reset();
 
     char line[640];
     long lines = 0;
@@ -1144,13 +1313,13 @@ static long playback_parse(void)
         if (path[0] == '\0') continue;
 
         bool valid_ts = (ts >= MIN_VALID_TS);
+        unsigned elapsed = tm_credit(ts, valid_ts, el_ms);   /* every line */
         if (filter_year && (!valid_ts || year_of_ts(ts) != filter_year))
             continue;
 
         char artist[NAME_MAX_LEN], title[NAME_MAX_LEN], album[NAME_MAX_LEN];
         bool have_album = resolve_meta(path, artist, title, album);
 
-        unsigned elapsed = (unsigned)(el_ms / 1000);
         /* Last.fm rule: counts as a play if >=50% heard or >=4 minutes */
         bool listened = (len_ms == 0) || (el_ms * 2 >= len_ms) || (el_ms >= 240000UL);
         lines++;
@@ -1191,16 +1360,28 @@ static long playback_parse(void)
             if (valid_ts)
                 tally_time(ts, elapsed);
             ACH_HOOK(ts, valid_ts, true, elapsed, artist, title);
-        } else if (el_ms >= 5000 && !pardoned(ts, path)) {
-            /* under 5s heard = a browsing tap, not a judgement on the song;
-             * a pardoned line was the machine's failure, not a verdict */
-            total_skips++;
-            struct agg *a = htable_get(&t_track, title);
-            if (a) a->skips++;
-            ACH_HOOK(ts, valid_ts, false, 0, artist, title);
+            if (valid_ts)
+                cov_mark(ts, elapsed);
+            ACH_TIME(ts, valid_ts, elapsed, true);
+        } else {
+            if (el_ms >= 5000 && !pardoned(ts, path)) {
+                /* under 5s heard = a browsing tap, not a judgement on the
+                 * song; a pardoned line was the machine's failure */
+                total_skips++;
+                struct agg *a = htable_get(&t_track, title);
+                if (a) a->skips++;
+                ACH_HOOK(ts, valid_ts, false, 0, artist, title);
+            }
+            /* not a play, but music was playing: its time counts */
+            tm_add_unplayed(ts, valid_ts, elapsed, artist, title,
+                            have_album ? album : artist);
+            if (valid_ts)
+                cov_mark(ts, elapsed);
+            ACH_TIME(ts, valid_ts, elapsed, false);
         }
     }
     lrd_close();
+    cov_finish();
     return lines;
 }
 
@@ -2297,6 +2478,9 @@ static void week_scan(int wi, struct week_info *w)
     wk_art_n = wk_trk_n = 0;
     long d_lo = display_day0 + (long)wi * 7, d_hi = d_lo + 7;
     unsigned long secs = 0;
+    unsigned long tm_sv_ts = tm_prev_ts;       /* own pass over the log */
+    unsigned tm_sv_c = tm_carry_ms;
+    tm_reset();
 
     bool scrob = src_scrob;
     if (scrob ? !lrd_open(LOG_PATH) : !lrd_open_playback())
@@ -2312,6 +2496,7 @@ static void week_scan(int wi, struct week_info *w)
         unsigned long ts;
         unsigned psecs;
         bool listened;
+        bool timeonly = false;
         char artist[NAME_MAX_LEN], title[NAME_MAX_LEN];
 
         if (scrob) {
@@ -2333,9 +2518,9 @@ static void week_scan(int wi, struct week_info *w)
             char walbum[NAME_MAX_LEN];
             resolve_meta(p, artist, title, walbum);
             listened = (len_ms == 0) || (el_ms * 2 >= len_ms) || (el_ms >= 240000UL);
-            psecs = (unsigned)(el_ms / 1000);
+            psecs = tm_credit(ts, ts >= MIN_VALID_TS, el_ms);
             if (!listened && (el_ms < 5000 || pardoned(ts, p)))
-                continue;   /* browsing tap / pardon, same as playback_parse */
+                timeonly = true;   /* tap / pardon: its time, not a skip */
         }
 
         if (ts < MIN_VALID_TS) continue;
@@ -2351,10 +2536,15 @@ static void week_scan(int wi, struct week_info *w)
             wk_add(wk_art, &wk_art_n, artist);
             wk_add(wk_trk, &wk_trk_n, title);
         } else {
-            w->skips++;
+            if (!scrob)
+                secs += psecs;   /* a scrobbler skip has no heard time */
+            if (!timeonly)
+                w->skips++;
         }
     }
     lrd_close();
+    tm_prev_ts = tm_sv_ts;
+    tm_carry_ms = tm_sv_c;
     w->mins = secs / 60;
 
     int bi = -1;
@@ -2702,7 +2892,7 @@ static int draw_card_body(int idx, int dir)
             long rel = days[i].day - display_day0;
             if (rel < 0 || rel >= 7L * n_weeks)
                 continue;
-            unsigned m = days[i].secs / 60;
+            unsigned m = day_shown_secs(&days[i]) / 60;
             if (m > 0xFFFF) m = 0xFFFF;
             grid[rel / 7][rel % 7] = (unsigned short)m;
             active++;
@@ -2725,6 +2915,8 @@ static int draw_card_body(int idx, int dir)
                 unsigned c = (t == 0)
                     ? blend565(grad_at(th, y), LCD_RGBPACK(255,255,255), 22)
                     : blend565(grad_at(th, y), th->accent, t);
+                if (m >= 1440)
+                    c = COL_FULL_DAY;
                 rb->lcd_set_foreground(c);
                 rb->lcd_fillrect(gx0 + w * pitch, y, cell, cell);
             }
