@@ -44,26 +44,29 @@ As of writing this, the deck includes:
 - A final card with your year at a glance, which is nice for sharing, contains less information than the year overviews
 
 <details>
-<summary><b>Click to see all 16 cards</b> (spoilers, obviously)</summary>
+<summary><b>Click to see all 19 pages</b> (spoilers, obviously)</summary>
 
 | | |
 |---|---|
-| ![card 1](screenshots/card_01.png) | ![card 2](screenshots/card_02.png) |
-| ![card 3](screenshots/card_03.png) | ![card 4](screenshots/card_04.png) |
-| ![card 5](screenshots/card_05.png) | ![card 6](screenshots/card_06.png) |
-| ![card 7](screenshots/card_07.png) | ![card 8](screenshots/card_08.png) |
-| ![card 9](screenshots/card_09.png) | ![card 10](screenshots/card_10.png) |
-| ![card 11](screenshots/card_11.png) | ![card 12](screenshots/card_12.png) |
-| ![card 13](screenshots/card_13.png) | ![card 14](screenshots/card_14.png) |
-| ![card 15](screenshots/card_15.png) | ![card 16](screenshots/card_16.png) |
+| ![page 1](screenshots/card_01.png) | ![page 2](screenshots/card_02.png) |
+| ![page 3](screenshots/card_03.png) | ![page 4](screenshots/card_04.png) |
+| ![page 5](screenshots/card_05.png) | ![page 6](screenshots/card_06.png) |
+| ![page 7](screenshots/card_07.png) | ![page 8](screenshots/card_08.png) |
+| ![page 9](screenshots/card_09.png) | ![page 10](screenshots/card_10.png) |
+| ![page 11](screenshots/card_11.png) | ![page 12](screenshots/card_12.png) |
+| ![page 13](screenshots/card_13.png) | ![page 14](screenshots/card_14.png) |
+| ![page 15](screenshots/card_15.png) | ![page 16](screenshots/card_16.png) |
+| ![page 17](screenshots/card_17.png) | ![page 18](screenshots/card_18.png) |
+| ![page 19](screenshots/card_19.png) | |
 
 </details>
+
 
 ## The non-standard cards, explained
 
 ### Your Year So Far (YYSF)
 
-![year overview card](screenshots/card_12.png)
+![year overview card](screenshots/card_14.png)
 
 The year overview shows the current year, broken up into calendar weeks. Pressing SELECT highlights the year bar and allows you to scroll between weeks.
 
@@ -86,7 +89,7 @@ When a week is highlighted, hitting SELECT again opens a card showing that week 
 
 ### Listening Type
 
-![listening type card](screenshots/card_14.png)
+![listening type card](screenshots/card_17.png)
 
 Similar to the Spotify Listening Personality: a 4-letter code based on 4 stats, giving one of 16 listening types.
 
@@ -125,7 +128,7 @@ Letter key: **R**oamer, **D**evotee, **E**xplorer, **F** = repeater, **S**ampler
 
 ### Achievements
 
-![achievements card](screenshots/card_15.png)
+![achievements card](screenshots/card_18.png)
 
 This is one I believe Spotify does not have! My inspiration comes from the popular browser game Cookie Clicker, known for its impossible achievements. As of writing this (July 22nd, 2026) there are 345 to collect, ranging from very simple (1 minute listened) to downright impossible. I won't spoil them here, but the [complete list](ACHIEVEMENTS.md) is available if you are curious.
 
