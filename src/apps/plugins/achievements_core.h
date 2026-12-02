@@ -142,6 +142,11 @@ static int      at_trackday_max;
 
 /* running profile for chronological listening-type detection */
 static long at_plays, at_skips, at_uniq, at_night, at_top_art;
+#ifdef ACH_PERSONAL
+static long at_personal;           /* plays by the personal badge's artist */
+static bool name_has_ci(const char *hay, const char *needle);
+#endif
+static int  at_tt;                 /* top_tenth_share(), refreshed every 128 plays */
 #define AT_TYPE_FLOOR 100   /* plays before a type can count */
 
 /* per-week listened seconds, Mon-aligned unix weeks; linear table with
@@ -242,6 +247,10 @@ static void at_reset(void)
     at_week_n = 0;
     at_daytrk_n = 0;
     at_plays = at_skips = at_uniq = at_night = at_top_art = 0;
+#ifdef ACH_PERSONAL
+    at_personal = 0;
+#endif
+    at_tt = 0;
 }
 
 /* current tally of one week, for live tier-crossing checks (achwatch) */
@@ -317,6 +326,10 @@ static void ach_tally(unsigned long ts, bool valid_ts, bool listened,
         /* running listening-type profile (chronological, so types you
          * pass THROUGH are collected, not just today's) */
         at_plays++;
+#ifdef ACH_PERSONAL
+        if (name_has_ci(artist, ACH_PERSONAL_ARTIST))
+            at_personal++;       /* entries hold no names: counted as plays arrive */
+#endif
         struct agg *aa = htable_get(&t_artist, artist);
         if (aa && aa->count > at_top_art) at_top_art = aa->count;
         struct agg *at = htable_get(&t_track, title);
@@ -326,12 +339,20 @@ static void ach_tally(unsigned long ts, bool valid_ts, bool listened,
         if (at_plays >= AT_TYPE_FLOOR) {
             /* same axes/tipping points as the personality card */
             int v0 = (int)(at_top_art * 100 / at_plays);
-            int v1 = (int)((at_plays - at_uniq) * 100 / at_plays);
+            /* every 128 plays; less often once there are many thousands of
+             * songs (it walks the whole list) */
+            long iv = 128;
+            while (iv < t_track.n / 64)
+                iv <<= 1;
+            if (at_plays == AT_TYPE_FLOOR || (at_plays & (iv - 1)) == 0)
+                at_tt = top_tenth_share();
+            long pps = at_uniq > 0 ? at_plays * 2 / at_uniq : 0;
+            int v1 = at_tt > pps ? at_tt : (int)(pps > 100 ? 100 : pps);
             long tot = at_plays + at_skips;
             int v2 = (int)(at_plays * 100 / tot);
             int v3 = (int)(at_night * 100 / at_plays);
-            int tt = ((v0 >= 45) << 3) | ((v1 >= 55) << 2)
-                   | ((v2 >= 78) << 1) |  (v3 >=  8);
+            int tt = ((v0 >= TYPE_MID_DEVOTEE) << 3) | ((v1 >= TYPE_MID_REPEATER) << 2)
+                   | ((v2 >= TYPE_MID_COMMITTED) << 1) | (v3 >= TYPE_MID_NIGHT);
             am_val[AM_TYPE0 + tt] = 1;
         }
     } else {
@@ -548,16 +569,17 @@ static void ach_eval(void)
     am_val[AM_STREAK]        = longest_streak();
 
     long btrk = 0, bart = 0, balb = 0, bloyal = 0, bskip = 0;
-    for (int i = 0; i < t_track.n; i++) {
-        const struct agg *a = &t_track.items[i];
-        if (a->count > btrk) btrk = a->count;
-        if (a->skips == 0 && a->count > bloyal) bloyal = a->count;
-        if (a->skips > bskip) bskip = a->skips;
+    for (const struct agg *a = ag_items; a < ag_items + ag_n; a++) {
+        if (a->kind == K_TRACK) {
+            if (a->count > btrk) btrk = a->count;
+            if (a->skips == 0 && a->count > bloyal) bloyal = a->count;
+            if (a->skips > bskip) bskip = a->skips;
+        } else if (a->kind == K_ARTIST) {
+            if (a->count > bart) bart = a->count;
+        } else if (a->count > balb) {
+            balb = a->count;
+        }
     }
-    for (int i = 0; i < t_artist.n; i++)
-        if (t_artist.items[i].count > bart) bart = t_artist.items[i].count;
-    for (int i = 0; i < t_album.n; i++)
-        if (t_album.items[i].count > balb) balb = t_album.items[i].count;
     am_val[AM_TRACK_PLAYS]  = btrk;
     am_val[AM_ARTIST_PLAYS] = bart;
     am_val[AM_ALBUM_PLAYS]  = balb;
@@ -629,11 +651,7 @@ static void ach_eval(void)
 #ifdef ACH_PERSONAL
     am_val[AM_PERSONAL] = 0;
     if (pers_open) {
-        long yp = 0;
-        for (int i = 0; i < t_artist.n; i++)
-            if (name_has_ci(t_artist.items[i].name, ACH_PERSONAL_ARTIST))
-                yp += t_artist.items[i].count;
-        am_val[AM_PERSONAL] = yp;
+        am_val[AM_PERSONAL] = at_personal;
     }
 #endif
 
@@ -1157,8 +1175,156 @@ static void ach_draw_row(int y, int i, bool selected)
     }
 }
 
+#ifdef SPUN_LOOKS
+/* ---- the achievement list in Bold / Poster ----
+ * (inserted by v2_batch5_looks.py beside the Classic ach_draw_screen) */
+static bool look_ach_screen(int cursor, int top, int done, int newn)
+{
+    if (spun_cfg.look == LOOK_CLASSIC || !look_fonts_ok((1u << LF_N) - 1))
+        return false;
+    struct look_pal p;
+    look_pal_for(CARD_ACH, &p);
+    bool bold = spun_cfg.look == LOOK_BOLD;
+    char buf[64];
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(true);       /* full-screen redraw per cursor move */
+#endif
+    if (bold) {
+        look_vgrad(p.g0[0], p.g0[1], p.g0[2], p.g1[0], p.g1[1], p.g1[2]);
+        look_glow(276, 30, 110, p.glow[0], p.glow[1], p.glow[2], 40);
+    } else {
+        post_fill(&p);
+        look_disc(312, -12, 58, p.shape, 256);
+    }
+    const char *kick;
+    unsigned kc;
+    if (cheat_rigged()) {
+        kick = "YOU KNOW WHAT YOU DID";
+        kc = COL_CHEAT;
+    } else if (done >= N_ACH - 1) {
+        kick = "CERTIFIED 100% ORGANIC";
+        kc = bold ? COL_ICE : look_dark(COL_ICE, 150);
+    } else {
+        kick = "ACHIEVEMENTS";
+        kc = bold ? p.accent : p.pink;
+    }
+    look_spaced(look_font[LF_B13], 16, 26, kick, 2, kc);
+    if (newn > 0)
+        rb->snprintf(buf, sizeof buf, "%d / %d unlocked, %d NEW", done, N_ACH, newn);
+    else
+        rb->snprintf(buf, sizeof buf, "%d / %d unlocked", done, N_ACH);
+    look_text(look_font[LF_S15], 16, 46, buf, bold ? p.soft : p.pink);
+
+    unsigned dim = bold ? blend565(bold_at(&p, 120), p.soft, 150)
+                        : blend565(p.bg, p.pink, 140);
+    for (int r = 0; r < ACH_ROWS; r++) {
+        int k = top + r;
+        if (k >= N_ACH)
+            break;
+        int i = ach_ord[k];
+        int y = ACH_Y0 + r * ACH_RH, cy = y + ACH_RH / 2 - 1;
+        bool green = (ach_vis[i] == AV_DONE) && ach_is_green(i);
+#ifdef ACH_PERSONAL
+        bool pers = (ach_table[i].metric == AM_PERSONAL) && ach_vis[i] != AV_HIDDEN;
+#else
+        const bool pers = false;
+#endif
+        if (k == cursor)
+            look_rect(8, y + 1, LCD_WIDTH - 16, ACH_RH - 2,
+                      bold ? LOOK_WHITE : p.shape, bold ? 36 : 100, 3, 3);
+        int t = ach_tier(i);
+        if (ach_vis[i] == AV_DONE) {
+            look_disc(20, cy, 7, green ? COL_CHEAT : ach_tier_col[t], 256);
+            look_disc(20, cy, 3, green ? COL_CHEAT_HI : ach_tier_hi[t], 256);
+        } else {
+            look_disc(20, cy, 4, bold ? p.soft : p.pink, pers ? 200 : 90);
+        }
+
+        char rtxt[36];
+        rtxt[0] = '\0';
+        if (ach_vis[i] == AV_DONE) {
+            if (new_get(i))
+                rb->strlcpy(rtxt, "NEW", sizeof rtxt);
+        } else if (ach_vis[i] == AV_GOAL) {
+            char a[16], b[16];
+            long thr = ach_threshold(i);
+            long v = am_val[ach_table[i].metric];
+            if (v < 0) v = 0;
+            if (v > thr) v = thr;
+            commafmt(v, a, sizeof a);
+            commafmt(thr, b, sizeof b);
+            rb->snprintf(rtxt, sizeof rtxt, "%s/%s", a, b);
+        }
+        int rw = rtxt[0] ? look_width(look_font[LF_B13], rtxt) : 0;
+        char nb[48];
+        const char *name = (ach_vis[i] == AV_HIDDEN) ? "? ? ?" : ach_table[i].name;
+        look_fit(look_font[LF_S15], name, LCD_WIDTH - 16 - rw - 10 - 36, nb, sizeof nb);
+        unsigned nc = green ? (bold ? COL_CHEAT_HI : look_dark(COL_CHEAT, 170))
+                    : (ach_vis[i] == AV_DONE)
+                        ? (bold ? ach_tier_hi[t] : look_dark(ach_tier_col[t], 150))
+                    : (ach_vis[i] == AV_GOAL) ? (bold ? p.ink : p.pink)
+                    : dim;
+        look_text(look_font[LF_S15], 36, y + 17, nb, nc);
+        if (rtxt[0]) {
+            unsigned rc = new_get(i)
+                ? (green ? COL_CHEAT
+                         : (bold ? ach_tier_col[t] : look_dark(ach_tier_col[t], 150)))
+                : dim;
+            look_text(look_font[LF_B13], LCD_WIDTH - 16 - rw, y + 17, rtxt, rc);
+        }
+    }
+
+    /* footer: description, then the date or a live progress bar */
+    int ci = ach_ord[cursor];
+    const char *desc = (ach_vis[ci] == AV_HIDDEN)
+                         ? "keep listening to reveal this one"
+                         : (ach_table[ci].metric == AM_F_CHEAT && !ach_unlocked(ci))
+                         ? "don't even try. the iPod will know"
+                         : ach_table[ci].desc;
+    char fb[72];
+    int ct = ach_tier(ci);
+    look_fit(look_font[LF_S15], desc, LCD_WIDTH - 32, fb, sizeof fb);
+    look_rect(16, 207, LCD_WIDTH - 32, 1, bold ? LOOK_WHITE : p.pink,
+              bold ? 40 : 60, 0, 0);
+    look_text(look_font[LF_S15], 16, 222, fb,
+              ach_vis[ci] != AV_DONE ? dim
+              : ach_is_green(ci) ? COL_CHEAT
+              : (bold ? ach_tier_col[ct] : look_dark(ach_tier_col[ct], 150)));
+    if (ach_vis[ci] == AV_DONE) {
+        char db[48];
+        unsigned long w = ach_when[ci];
+        if (w > MIN_VALID_TS) {
+            int dy, dm, dd;
+            civil_from_days((long)(w / 86400UL), &dy, &dm, &dd);
+            rb->snprintf(db, sizeof db, "earned %s %d %d", month_abbr[dm], dd, dy);
+        } else {
+            rb->strlcpy(db, "earned before records began", sizeof db);
+        }
+        look_text(look_font[LF_B13], 16, 237, db, dim);
+    } else if (ach_vis[ci] != AV_HIDDEN) {
+        long v = am_val[ach_table[ci].metric], th = ach_threshold(ci);
+        if (v > th) v = th;
+        if (v < 0) v = 0;
+        int w = LCD_WIDTH - 32;
+        look_rect(16, 230, w, 4, bold ? LOOK_WHITE : p.pink, bold ? 45 : 55, 2, 2);
+        int fill = (int)((long)w * v / (th ? th : 1));
+        if (fill >= 4)
+            look_rect(16, 230, fill, 4, bold ? p.accent : p.word, 256, 2, 2);
+    }
+    rb->lcd_update();
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(false);
+#endif
+    return true;
+}
+#endif /* SPUN_LOOKS */
+
 static void ach_draw_screen(int cursor, int top, int done, int newn)
 {
+#ifdef SPUN_LOOKS
+    if (look_ach_screen(cursor, top, done, newn))
+        return;
+#endif
     const struct theme *th = &ach_th;
     char buf[64];
 
@@ -1543,6 +1709,14 @@ static int ach_wrapped_card(int idx, int dir)
     };
     bool rig = cheat_rigged();
 
+#ifdef SPUN_LOOKS
+    {
+        int lr = 0;
+        if (look_ach(idx, dir, ach_cache_done, N_ACH, ach_cache_new,
+                     ach_cache_finish, rig, &lr))
+            return lr;
+    }
+#endif
     fill_gradient(th);
     if (rig)
         kicker(22, "YOU KNOW WHAT YOU DID", COL_CHEAT);

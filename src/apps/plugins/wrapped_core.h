@@ -39,6 +39,7 @@
 #define PLAYBACK_LOG_PATH "/.rockbox/playback.log"
 #define PLAYBACK_LOG_STEM "/.rockbox/playback"   /* rotated: playback_0001.log ... */
 #define NAME_MAX_LEN   40
+static bool wrapped_quiet;      /* set by the watcher: nothing on screen (see load_msg) */
 
 /* ---- cheat detection ----
  * The core logger signs everything it writes to the playback family
@@ -158,13 +159,29 @@ static inline int wheel_steps(void)
 #define ACH_TIME(ts, valid_ts, secs, played) do { } while (0)
 #endif
 
+/* ---- the lists: songs, artists, albums (2026-12-02) ----
+ * One dense, append-only array for all three kinds, found through an index
+ * of slots. An entry is 32 bytes and holds no name: it is known by a 40-bit
+ * hash of its name (its first 39 bytes, as ever) and remembers where in the
+ * log a line that names it starts, so the few names a page shows are read
+ * back from the log when they are needed (agg_name). The three kinds share
+ * whatever memory the player has (it used to be three fixed tables of
+ * 68-byte entries: 4,000 songs on a 6th gen, 2,000 on a Video). */
+enum { K_TRACK, K_ARTIST, K_ALBUM, K_N };
+#define LOC_NONE 0xFFFFFFFFu
+
 struct agg {
+    uint32_t       h;        /* name hash, salted by kind (with h2: the key) */
+    uint32_t       loc;      /* where a line that names it starts in the log;
+                                songs: their latest listened play (its file) */
+    unsigned       seconds;  /* listened time */
     int            count;    /* listened plays (rating L) */
-    unsigned       seconds;  /* summed track length for L plays */
-    int            skips;    /* rating S occurrences */
     int            night;    /* plays between midnight and 5am */
-    unsigned long  last_ts;  /* most recent listened play (0 = unknown) */
-    char           name[NAME_MAX_LEN];
+    uint32_t       last_ts;  /* songs: most recent listened play (0 = unknown) */
+    int            owner1;   /* songs: artist entry + 1 (0 = unknown) */
+    uint16_t       skips;    /* rating S occurrences (stops at 65,535) */
+    uint8_t        h2;       /* 8 more bits of the name hash */
+    uint8_t        kind;     /* K_* */
 };
 
 /* ranking modes for top_n() */
@@ -184,16 +201,23 @@ struct daycount {
     unsigned char full;  /* music in every one of its 1,440 minutes */
 };
 
+/* one kind's view of the list */
 struct htable {
-    struct agg *items;
-    int        *slots;   /* slot -> (item index + 1); 0 = empty */
-    int         cap;
-    int         mask;    /* slots size - 1 (power of two) */
-    int         n;
+    int kind;
+    int n;           /* its entries (Year vs year's extra ones not counted) */
 };
 
 /* aggregate results */
-static struct htable t_artist, t_track, t_album;
+static struct htable t_track = { K_TRACK, 0 }, t_artist = { K_ARTIST, 0 },
+                     t_album = { K_ALBUM, 0 };
+static struct agg *ag_items;         /* every entry, in the order first seen */
+static int         ag_n, ag_cap;
+static void       *ag_slots;         /* item index + 1; 16 bits while they fit */
+static unsigned    ag_nslots;
+static bool        ag_wide;
+static uint32_t    ag_loc = LOC_NONE;  /* where the line being counted starts */
+static unsigned    crunch_gen;       /* bumped by every log crunch (what was
+                                        read back from the log belongs to one) */
 static struct daycount *days;
 static int    day_cap, day_n;
 static int    hour_hist[24];
@@ -204,11 +228,10 @@ static long   total_seconds;   /* sum of L lengths */
 static long   ts_min, ts_max;
 static int    unique_tracks;   /* distinct titles with >=1 listened play */
 
-/* representative folder per album item, used for cover-art lookup
- * (only populated in playback.log mode, where we have real file paths) */
-#define ART_PATH_MAX 104
-static char (*album_dir)[ART_PATH_MAX];
-static int   album_dir_cap;
+/* every entry of one kind, in the order first seen */
+#define AG_EACH(a, k) \
+    for (struct agg *a = ag_items; a < ag_items + ag_n; a++) \
+        if (a->kind == (k))
 
 /* bump allocator over the plugin buffer */
 static char  *abuf;
@@ -239,60 +262,93 @@ static unsigned hash_str(const char *s)
     return h;
 }
 
-static bool htable_init(struct htable *t, int cap)
+/* what one entry costs: itself, its index slots, and the two counters Year
+ * vs year borrows per entry when its page is shown */
+#define AG_SLOTS(cap)  ((unsigned)(cap) + (unsigned)(cap) / 4 + 16)
+#define AG_BYTES(cap)  ((size_t)(cap) * sizeof(struct agg) \
+                        + (size_t)AG_SLOTS(cap) * ((cap) > 65534 ? 4 : 2))
+#define AG_YVY_BYTES(cap) ((size_t)(cap) * 4)
+
+/* (re)start the list with room for cap entries of any kind */
+static bool ag_init(int cap)
 {
-    int slots = next_pow2(cap * 2);
-    t->items = aalloc((size_t)cap * sizeof(struct agg));
-    t->slots = aalloc((size_t)slots * sizeof(int));
-    if (!t->items || !t->slots)
-        return false;
-    t->cap  = cap;
-    t->mask = slots - 1;
-    t->n    = 0;
-    return true;
+    ag_n = 0;
+    t_track.n = t_artist.n = t_album.n = 0;
+    ag_wide = cap > 65534;
+    ag_nslots = AG_SLOTS(cap);
+    ag_items = aalloc((size_t)cap * sizeof(struct agg));
+    ag_slots = aalloc((size_t)ag_nslots * (ag_wide ? 4 : 2));
+    ag_cap = (ag_items && ag_slots) ? cap : 0;
+    return ag_cap > 0;
+}
+
+/* the key of a name: FNV-1a over its first 39 bytes (what used to be stored
+ * and compared) plus 8 bits of a second hash; salted by kind */
+static uint32_t ag_key(int kind, const char *name, uint8_t *h2)
+{
+    uint32_t h = 2166136261u, g = 5381u;
+    for (int i = 0; i < NAME_MAX_LEN - 1 && name[i]; i++) {
+        unsigned char c = (unsigned char)name[i];
+        h = (h ^ c) * 16777619u;
+        g = g * 33u + c;
+    }
+    *h2 = (uint8_t)(g ^ (g >> 8) ^ (g >> 16));
+    return h + (uint32_t)kind * 0x9E3779B9u;
+}
+
+/* mode 0: find only. 1: find or add. 2: find or add without counting it in
+ * its kind (Year vs year, for songs only last year had) */
+static struct agg *ag_lookup(struct htable *t, const char *name, int mode)
+{
+    if (!ag_cap)
+        return NULL;
+    uint8_t h2;
+    uint32_t h = ag_key(t->kind, name, &h2);
+    unsigned i = (unsigned)(((uint64_t)h * ag_nslots) >> 32);
+    for (;;) {
+        unsigned s = ag_wide ? ((uint32_t *)ag_slots)[i] : ((uint16_t *)ag_slots)[i];
+        if (!s)
+            break;
+        struct agg *a = &ag_items[s - 1];
+        if (a->h == h && a->h2 == h2 && a->kind == t->kind)
+            return a;
+        if (++i == ag_nslots)
+            i = 0;
+    }
+    if (!mode || ag_n >= ag_cap)
+        return NULL;
+    struct agg *a = &ag_items[ag_n++];
+    rb->memset(a, 0, sizeof *a);
+    a->h = h;
+    a->h2 = h2;
+    a->kind = (uint8_t)t->kind;
+    a->loc = ag_loc;
+    if (ag_wide)
+        ((uint32_t *)ag_slots)[i] = (uint32_t)ag_n;
+    else
+        ((uint16_t *)ag_slots)[i] = (uint16_t)ag_n;
+    if (mode == 1)
+        t->n++;
+    return a;
 }
 
 /* find existing only: never mints an entry */
 static struct agg * __attribute__((unused)) htable_find(struct htable *t, const char *name)
 {
-    if (!t->slots)
-        return NULL;
-    char key[NAME_MAX_LEN];
-    rb->strlcpy(key, name, NAME_MAX_LEN);
-    unsigned h = hash_str(key);
-    int i = (int)(h & t->mask);
-    while (t->slots[i]) {
-        struct agg *a = &t->items[t->slots[i] - 1];
-        if (rb->strcmp(a->name, key) == 0)
-            return a;
-        i = (i + 1) & t->mask;
-    }
-    return NULL;
+    return ag_lookup(t, name, 0);
 }
 
-/* find existing or create; returns NULL only if table is full */
+/* find existing or create; returns NULL only if the list is full */
 static struct agg *htable_get(struct htable *t, const char *name)
 {
-    /* hash and compare the STORED (truncated) form of the name: a 40+ char
-     * name hashed/compared in full never matches its truncated entry and
-     * would spawn a duplicate aggregate on every play */
-    char key[NAME_MAX_LEN];
-    rb->strlcpy(key, name, NAME_MAX_LEN);
-    unsigned h = hash_str(key);
-    int i = (int)(h & t->mask);
-    while (t->slots[i]) {
-        struct agg *a = &t->items[t->slots[i] - 1];
-        if (rb->strcmp(a->name, key) == 0)
-            return a;
-        i = (i + 1) & t->mask;
-    }
-    if (t->n >= t->cap)
-        return NULL;
-    struct agg *a = &t->items[t->n];
-    rb->strlcpy(a->name, key, NAME_MAX_LEN);
-    t->slots[i] = t->n + 1;
-    t->n++;
-    return a;
+    return ag_lookup(t, name, 1);
+}
+
+/* one more skip of a song */
+static inline void ag_skip(struct agg *a)
+{
+    if (a->skips < 0xFFFF)
+        a->skips++;
 }
 
 static void day_add(long day, unsigned secs)
@@ -363,11 +419,28 @@ static bool     lrd_hash_on;
 static uint64_t lrd_hash;
 static uint64_t lrd_hash_n;
 
+/* where things are in the log: lrd_base = bytes of this pass before lrd_buf,
+ * lrd_line_off = where the line lrd_line last returned starts. The crunch
+ * also notes where each file of the family ends (fam_*), so any line can be
+ * read back later from its offset alone (line_at). */
+static uint32_t lrd_base, lrd_line_off;
+#define FAM_MAX 256
+static uint32_t fam_end[FAM_MAX];    /* bytes up to the end of file k */
+static uint16_t fam_no[FAM_MAX];     /* its number; 0 = the live log */
+static int      fam_n;
+static bool     fam_rec;             /* this pass notes the family (the crunch) */
+static bool     fam_scrob;           /* the noted family is the scrobbler log */
+static int      lrd_no;              /* the open file's number */
+static bool     lrd_noted;           /* its end is in fam_end already */
+
 static bool lrd_open(const char *path)
 {
     lrd.fd   = rb->open(path, O_RDONLY);
     lrd.pos  = lrd.len = 0;
     lrd.next = -1;
+    lrd_base = 0;
+    lrd_no = 0;
+    lrd_noted = false;
     return lrd.fd >= 0;
 }
 
@@ -387,6 +460,8 @@ static bool lrd_advance(void)
     while (lrd.next > 0) {
         char p[48];
         rb->snprintf(p, sizeof p, "%s_%04d.log", PLAYBACK_LOG_STEM, lrd.next);
+        lrd_no = lrd.next;
+        lrd_noted = false;
         lrd.next++;
         lrd.fd = rb->open(p, O_RDONLY);
         if (lrd.fd >= 0)
@@ -395,6 +470,8 @@ static bool lrd_advance(void)
     }
     if (lrd.next == 0) {
         lrd.next = -1;         /* the live log is the final link */
+        lrd_no = 0;
+        lrd_noted = false;
         lrd.fd = rb->open(PLAYBACK_LOG_PATH, O_RDONLY);
     }
     return lrd.fd >= 0;
@@ -407,6 +484,7 @@ static bool lrd_open_playback(void)
 {
     lrd.pos = lrd.len = 0;
     lrd.next = 1;
+    lrd_base = 0;
     return lrd_advance();
 }
 
@@ -417,8 +495,10 @@ static bool lrd_open_playback(void)
 static bool lrd_line(char *line, int sz)
 {
     int n = 0;
+    bool started = false;
     for (;;) {
         if (lrd.pos >= lrd.len) {
+            lrd_base += (uint32_t)lrd.len;
             lrd.len = (lrd.fd >= 0) ? rb->read(lrd.fd, lrd_buf, sizeof(lrd_buf)) : 0;
             if (lrd_hash_on && lrd.len > 0) {
                 lrd_hash = pbl_hash_step(lrd_hash, lrd_buf, lrd.len);
@@ -427,12 +507,21 @@ static bool lrd_line(char *line, int sz)
             lrd.pos = 0;
             if (lrd.len <= 0) {
                 lrd.len = 0;
+                if (fam_rec && lrd.fd >= 0 && !lrd_noted && fam_n < FAM_MAX) {
+                    fam_end[fam_n] = lrd_base;        /* this file ends here */
+                    fam_no[fam_n++] = (uint16_t)lrd_no;
+                    lrd_noted = true;
+                }
                 if (n > 0)
                     break;                    /* flush an unterminated tail */
                 if (lrd.next >= 0 && lrd_advance())
                     continue;                 /* next file in the family */
                 break;
             }
+        }
+        if (!started) {
+            lrd_line_off = lrd_base + (uint32_t)lrd.pos;
+            started = true;
         }
         char c = lrd_buf[lrd.pos++];
         if (c == '\n') { line[n] = '\0'; return true; }
@@ -857,6 +946,10 @@ static long wrapped_parse(void)
 {
     if (!lrd_open(LOG_PATH))
         return -1;
+    crunch_gen++;
+    fam_n = 0;                   /* note the log's layout for line_at */
+    fam_rec = true;
+    fam_scrob = true;
 
     /* 640 like every other reader: a line truncated here but counted by the
      * year pre-scan would let the picker offer a year the parse then drops */
@@ -870,6 +963,7 @@ static long wrapped_parse(void)
         int nf = split_tabs(line, f, 8);
         if (nf < 7)
             continue;
+        ag_loc = lrd_line_off;   /* entries first seen here are named by this line */
 
         const char *artist = f[0];
         const char *album  = f[1];
@@ -901,6 +995,7 @@ static long wrapped_parse(void)
                 a->count++; a->seconds += length;
                 if (night) a->night++;
                 if (valid_ts && ts > a->last_ts) a->last_ts = ts;
+                a->loc = ag_loc;
             }
             if (album[0]) {
                 a = htable_get(&t_album, album);
@@ -913,11 +1008,13 @@ static long wrapped_parse(void)
         } else {
             total_skips++;
             struct agg *a = htable_get(&t_track, title);
-            if (a) a->skips++;
+            if (a) ag_skip(a);
             ACH_HOOK(ts, valid_ts, false, 0, artist, title);
         }
     }
     lrd_close();
+    fam_rec = false;
+    ag_loc = LOC_NONE;
     return lines;
 }
 
@@ -1027,7 +1124,7 @@ static void path_to_meta(const char *path, char *artist, int asz, char *title, i
  * ============================================================ */
 
 #define DBMAP_PATH  "/.rockbox/wrapped_dbmap.dat"
-#define DBMAP_MAGIC 0x57446232UL   /* "WDb2": hashes of canon_path() */
+#define DBMAP_MAGIC 0x57446233UL   /* "WDb3": names in 4-byte steps */
 
 /* Rockbox names one file two ways: the database and resumed queues use
  * the volume form "/<HDD0>/Music/x.mp3", the file browser "/Music/x.mp3".
@@ -1042,48 +1139,76 @@ static const char *canon_path(const char *p)
 
 struct dbmap_ent {
     unsigned       hash;     /* hash_str of the full file path   */
-    unsigned short artist;   /* pool offsets; 0 = unknown/empty  */
-    unsigned short album;
+    unsigned short artist;   /* pool offsets in DBMAP_UNIT steps; */
+    unsigned short album;    /* 0 = unknown/empty                 */
     unsigned short title;
     unsigned short pad;
 };
 
+/* names are stored in 4-byte steps so 16-bit offsets reach 256 KB */
+#define DBMAP_UNIT      4u
+#define DBMAP_POOL_MAX  (0xFFFFu * DBMAP_UNIT)
+#define DBMAP_MAX_FILES 65534            /* 16-bit slots: entry index + 1 */
+
 static struct dbmap_ent *dbmap;
-static int      *dbmap_slots;        /* -> entry index + 1; 0 = empty */
+static unsigned short *dbmap_slots;  /* -> entry index + 1; 0 = empty */
 static int       dbmap_n, dbmap_cap, dbmap_mask;
 static char     *dbmap_pool;
 static unsigned  dbmap_pool_used, dbmap_pool_cap;
 static size_t    abuf_floor;         /* dbmap lives below this watermark,
                                         wrapped_reload resets down to it */
+/* while the map is built: string hash -> pool offset (0 = empty slot), in
+ * the top of the buffer that nothing else uses yet */
+static unsigned short *dbmap_ih;
+static unsigned  dbmap_ih_mask, dbmap_ih_n;
+
+static unsigned dbmap_step(unsigned len)
+{
+    return (len + DBMAP_UNIT - 1) & ~(DBMAP_UNIT - 1);
+}
 
 /* intern a string in the pool (offset 0 = the empty string) */
 static unsigned short dbmap_intern(const char *s)
 {
     if (!s || !s[0])
         return 0;
-    unsigned p = 1;
-    while (p < dbmap_pool_used) {           /* linear dedup: pool is small */
-        if (!rb->strcmp(dbmap_pool + p, s))
-            return (unsigned short)p;
-        p += rb->strlen(dbmap_pool + p) + 1;
+    unsigned i = 0;
+    if (dbmap_ih) {
+        i = hash_str(s) & dbmap_ih_mask;
+        while (dbmap_ih[i]) {
+            if (!rb->strcmp(dbmap_pool + (unsigned)dbmap_ih[i] * DBMAP_UNIT, s))
+                return dbmap_ih[i];
+            i = (i + 1) & dbmap_ih_mask;
+        }
+    } else {                                /* no room for the table: scan */
+        unsigned p = DBMAP_UNIT;
+        while (p < dbmap_pool_used) {
+            if (!rb->strcmp(dbmap_pool + p, s))
+                return (unsigned short)(p / DBMAP_UNIT);
+            p += dbmap_step(rb->strlen(dbmap_pool + p) + 1);
+        }
     }
     unsigned len = rb->strlen(s) + 1;
-    if (dbmap_pool_used + len > dbmap_pool_cap || dbmap_pool_used + len > 0xFFFF)
+    unsigned at = dbmap_pool_used;          /* always a whole step */
+    if (at + dbmap_step(len) > dbmap_pool_cap || at / DBMAP_UNIT > 0xFFFFu)
         return 0;                           /* pool full: entry goes unknown */
-    rb->memcpy(dbmap_pool + dbmap_pool_used, s, len);
-    p = dbmap_pool_used;
-    dbmap_pool_used += len;
-    return (unsigned short)p;
+    rb->memcpy(dbmap_pool + at, s, len);    /* the padding stays zero */
+    dbmap_pool_used += dbmap_step(len);
+    if (dbmap_ih && dbmap_ih_n < (dbmap_ih_mask + 1) / 4 * 3) {
+        dbmap_ih[i] = (unsigned short)(at / DBMAP_UNIT);
+        dbmap_ih_n++;
+    }
+    return (unsigned short)(at / DBMAP_UNIT);
 }
 
 static void dbmap_index(void)               /* (re)build the slot table */
 {
-    rb->memset(dbmap_slots, 0, (size_t)(dbmap_mask + 1) * sizeof(int));
+    rb->memset(dbmap_slots, 0, (size_t)(dbmap_mask + 1) * sizeof(*dbmap_slots));
     for (int i = 0; i < dbmap_n; i++) {
         int s = (int)(dbmap[i].hash & dbmap_mask);
         while (dbmap_slots[s])
             s = (s + 1) & dbmap_mask;
-        dbmap_slots[s] = i + 1;
+        dbmap_slots[s] = (unsigned short)(i + 1);
     }
 }
 
@@ -1115,6 +1240,19 @@ static void dbmap_save(int db_entries)
     rb->close(fd);
 }
 
+/* a loaded map points inside its pool and every name ends there */
+static bool dbmap_sane(void)
+{
+    if (dbmap_pool_used < DBMAP_UNIT || dbmap_pool_used % DBMAP_UNIT
+        || dbmap_pool[dbmap_pool_used - 1] != '\0')
+        return false;
+    unsigned lim = dbmap_pool_used / DBMAP_UNIT;
+    for (int i = 0; i < dbmap_n; i++)
+        if (dbmap[i].artist >= lim || dbmap[i].album >= lim || dbmap[i].title >= lim)
+            return false;
+    return true;
+}
+
 /* set up the map: cached file if it matches the DB's current entry count,
  * else one full sweep of the database. Call once per plugin run, BEFORE
  * the aggregate tables are allocated (it eats the bottom of the buffer). */
@@ -1122,6 +1260,7 @@ static void dbmap_init(void)
 {
     dbmap = NULL;
     dbmap_slots = NULL;
+    dbmap_ih = NULL;
     dbmap_n = 0;
 
     struct tagcache_stat *stat = rb->tagcache_get_stat();
@@ -1129,27 +1268,27 @@ static void dbmap_init(void)
         return;                             /* no DB: path parsing it is */
     int total = stat->total_entries;
 
-    /* memory: entries + slots + pool, at most ~a third of the buffer */
-    dbmap_cap = total;
-    int slots = next_pow2(dbmap_cap * 2);
-    dbmap_pool_cap = (unsigned)dbmap_cap * 24;
-    if (dbmap_pool_cap > 0xFFFF) dbmap_pool_cap = 0xFFFF;
-    if (dbmap_pool_cap < 4096)   dbmap_pool_cap = 4096;
-    size_t need = (size_t)dbmap_cap * sizeof(struct dbmap_ent)
-                + (size_t)slots * sizeof(int) + dbmap_pool_cap;
-    if (need > abuf_sz / 3)
+    /* memory: a third of the buffer (the lists take all the rest) */
+    size_t budget = abuf_sz / 3;
+    dbmap_cap = total < DBMAP_MAX_FILES ? total : DBMAP_MAX_FILES;
+    int slots = next_pow2(dbmap_cap + dbmap_cap / 2 + 1);
+    size_t fixed = (size_t)dbmap_cap * sizeof(struct dbmap_ent)
+                 + (size_t)slots * sizeof(*dbmap_slots) + 16;
+    size_t need = fixed + 4096;
+    if (need > budget)
         return;                             /* library too big: fall back */
+    size_t pool_cap = budget - fixed;
+    if (pool_cap > DBMAP_POOL_MAX)
+        pool_cap = DBMAP_POOL_MAX;
 
     dbmap       = aalloc((size_t)dbmap_cap * sizeof(struct dbmap_ent));
-    dbmap_slots = aalloc((size_t)slots * sizeof(int));
-    dbmap_pool  = aalloc(dbmap_pool_cap);
-    if (!dbmap || !dbmap_slots || !dbmap_pool) {
+    dbmap_slots = aalloc((size_t)slots * sizeof(*dbmap_slots));
+    if (!dbmap || !dbmap_slots) {
         dbmap = NULL;
         return;
     }
     dbmap_mask = slots - 1;
-    dbmap_pool[0] = '\0';                   /* offset 0 = "" */
-    dbmap_pool_used = 1;
+    size_t pool_at = abuf_used;             /* the pool is the last piece */
 
     /* try the cache first */
     int fd = rb->open(DBMAP_PATH, O_RDONLY);
@@ -1158,19 +1297,47 @@ static void dbmap_init(void)
         if (rb->read(fd, hdr, sizeof(hdr)) == sizeof(hdr)
             && hdr[0] == DBMAP_MAGIC && (int)hdr[1] == total
             && (int)hdr[2] > 0 && (int)hdr[2] <= dbmap_cap
-            && hdr[3] > 0 && hdr[3] <= dbmap_pool_cap) {
+            && hdr[3] >= DBMAP_UNIT && hdr[3] <= pool_cap
+            && (dbmap_pool = aalloc(hdr[3])) != NULL) {
             int n = (int)hdr[2];
+            dbmap_pool_cap = hdr[3];
             if (rb->read(fd, dbmap, n * sizeof(struct dbmap_ent))
                     == (ssize_t)(n * sizeof(struct dbmap_ent))
                 && rb->read(fd, dbmap_pool, hdr[3]) == (ssize_t)hdr[3]) {
                 dbmap_n = n;
                 dbmap_pool_used = hdr[3];
-                dbmap_index();
-                rb->close(fd);
-                return;
+                if (dbmap_sane()) {
+                    dbmap_index();
+                    rb->close(fd);
+                    return;
+                }
+                dbmap_n = 0;
             }
+            abuf_used = pool_at;            /* give the pool back */
         }
         rb->close(fd);
+    }
+
+    dbmap_pool = aalloc(pool_cap);
+    if (!dbmap_pool) {
+        dbmap = NULL;
+        return;
+    }
+    dbmap_pool_cap = (unsigned)pool_cap;
+    rb->memset(dbmap_pool, 0, DBMAP_UNIT);  /* offset 0 = "" */
+    dbmap_pool_used = DBMAP_UNIT;
+
+    /* the dedup table, from the top of the buffer (nothing lives there yet) */
+    {
+        size_t ih_slots = (size_t)next_pow2(dbmap_cap * 2);
+        size_t ih_bytes = ih_slots * sizeof(*dbmap_ih);
+        if (abuf_used + 4096 + ih_bytes <= abuf_sz) {
+            dbmap_ih = (unsigned short *)(void *)
+                       (((uintptr_t)(abuf + abuf_sz - ih_bytes)) & ~(uintptr_t)3);
+            rb->memset(dbmap_ih, 0, ih_bytes);
+            dbmap_ih_mask = (unsigned)ih_slots - 1;
+            dbmap_ih_n = 0;
+        }
     }
 
     /* full sweep: every file the DB knows, with artist/album/title.
@@ -1179,6 +1346,7 @@ static void dbmap_init(void)
     struct tagcache_search tcs;
     if (!rb->tagcache_search(&tcs, tag_filename)) {
         dbmap = NULL;
+        dbmap_ih = NULL;
         return;
     }
     char fname[MAX_PATH], meta[160];
@@ -1197,10 +1365,14 @@ static void dbmap_init(void)
                                           meta, sizeof(meta))
                         ? dbmap_intern(meta) : 0;
         dbmap_n++;
-        if ((dbmap_n & 63) == 0)
+        if ((dbmap_n & 63) == 0 && !wrapped_quiet)
             rb->splashf(0, "Reading database... %d/%d", dbmap_n, total);
     }
     rb->tagcache_search_finish(&tcs);
+    dbmap_ih = NULL;                        /* the table's memory is free again */
+    /* keep only the part of the pool that holds names */
+    abuf_used = pool_at + dbmap_pool_used;
+    dbmap_pool_cap = dbmap_pool_used;
     if (dbmap_n > 0) {
         dbmap_index();
         dbmap_save(total);
@@ -1224,9 +1396,9 @@ static bool resolve_meta(const char *path, char *artist, char *title,
     const struct dbmap_ent *e = dbmap_get(path);
     album[0] = '\0';
     if (e) {
-        const char *ar = dbmap_pool + e->artist;
-        const char *ti = dbmap_pool + e->title;
-        const char *al = dbmap_pool + e->album;
+        const char *ar = dbmap_pool + (unsigned)e->artist * DBMAP_UNIT;
+        const char *ti = dbmap_pool + (unsigned)e->title * DBMAP_UNIT;
+        const char *al = dbmap_pool + (unsigned)e->album * DBMAP_UNIT;
         if (dbmap_real(ar) && dbmap_real(ti)) {
             rb->strlcpy(artist, ar, NAME_MAX_LEN);
             rb->strlcpy(title, ti, NAME_MAX_LEN);
@@ -1287,6 +1459,334 @@ static bool pardoned(unsigned long ts, const char *path)
     return false;
 }
 
+/* ---- names and files, read back from the log ----
+ * A list entry knows only where a line that names it starts (agg.loc, an
+ * offset into the family as the crunch read it). These read that one line
+ * again, with a file handle of their own (never the shared reader), and
+ * take the name or the file path from it exactly as the crunch did. */
+static bool line_at(uint32_t loc, char *line, int sz)
+{
+    int k = 0;
+    while (k < fam_n && loc >= fam_end[k])
+        k++;
+    if (loc == LOC_NONE || k >= fam_n)
+        return false;
+    uint32_t local = loc - (k ? fam_end[k - 1] : 0);
+    char p[48];
+    const char *path = fam_scrob ? LOG_PATH : PLAYBACK_LOG_PATH;
+    if (!fam_scrob && fam_no[k]) {
+        rb->snprintf(p, sizeof p, "%s_%04d.log", PLAYBACK_LOG_STEM, fam_no[k]);
+        path = p;
+    }
+    int fd = rb->open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    int n = 0;
+    if (rb->lseek(fd, (off_t)local, SEEK_SET) == (off_t)local) {
+        static char raw[720];
+        int got = rb->read(fd, raw, sizeof raw);
+        for (int i = 0; i < got; i++) {         /* as lrd_line cuts a line */
+            char c = raw[i];
+            if (c == '\n')
+                break;
+            if (c != '\r' && n < sz - 1)
+                line[n++] = c;
+        }
+    }
+    line[n] = '\0';
+    rb->close(fd);
+    return n > 0;
+}
+
+/* an entry's line, taken apart: its artist, title and album (album "" when
+ * the line has none) and, for the playback log, the file path in line[] */
+static bool agg_line(const struct agg *a, char *line, int sz, char **path,
+                     char *artist, char *title, char *album)
+{
+    *path = NULL;
+    artist[0] = title[0] = album[0] = '\0';
+    if (!a || !line_at(a->loc, line, sz))
+        return false;
+    if (fam_scrob) {
+        char *f[8];
+        if (split_tabs(line, f, 8) < 7)
+            return false;
+        rb->strlcpy(artist, f[0][0] ? f[0] : "(unknown)", NAME_MAX_LEN);
+        rb->strlcpy(title,  f[2][0] ? f[2] : "(unknown)", NAME_MAX_LEN);
+        rb->strlcpy(album,  f[1], NAME_MAX_LEN);
+        return true;
+    }
+    char *p = line;
+    if (!(p = next_colon(p)) || !(p = next_colon(p)) || !(p = next_colon(p)) || !p[0])
+        return false;
+    *path = p;
+    if (!resolve_meta(p, artist, title, album))
+        album[0] = '\0';
+    return true;
+}
+
+/* an entry's name. Looked up once per crunch and kept: a page shows a
+ * handful, and holds the pointers while it animates. */
+#define NM_N 48
+static struct {
+    const struct agg *a;
+    unsigned gen;
+    char s[NAME_MAX_LEN];
+} nm_cache[NM_N];
+static int nm_next;
+
+static const char * __attribute__((unused)) agg_name(const struct agg *a)
+{
+    if (!a)
+        return "";
+    for (int i = 0; i < NM_N; i++)
+        if (nm_cache[i].a == a && nm_cache[i].gen == crunch_gen)
+            return nm_cache[i].s;
+    int slot = nm_next;
+    nm_next = (nm_next + 1) % NM_N;
+    nm_cache[slot].a = a;
+    nm_cache[slot].gen = crunch_gen;
+    char *s = nm_cache[slot].s;
+    s[0] = '\0';
+    char line[640], ar[NAME_MAX_LEN], ti[NAME_MAX_LEN], al[NAME_MAX_LEN];
+    char *path;
+    if (agg_line(a, line, sizeof line, &path, ar, ti, al))
+        rb->strlcpy(s, a->kind == K_TRACK ? ti : a->kind == K_ARTIST ? ar
+                       : al[0] ? al : ar, NAME_MAX_LEN);
+    return s;
+}
+
+/* the file an entry's line names (songs: where they were last played from) */
+static bool __attribute__((unused)) agg_path(const struct agg *a, char *out, int sz)
+{
+    char line[640], ar[NAME_MAX_LEN], ti[NAME_MAX_LEN], al[NAME_MAX_LEN];
+    char *path;
+    if (!agg_line(a, line, sizeof line, &path, ar, ti, al) || !path)
+        return false;
+    rb->strlcpy(out, canon_path(path), sz);
+    return true;
+}
+
+/* a thin bar along the bottom edge while a whole pass over the log runs
+ * (Year vs year): drawn over the page that is still up, from a quarter of
+ * a second in, in the coming page's accent */
+static long bar_t0;
+static int  bar_w;
+static void __attribute__((unused)) bar_start(void)
+{
+    bar_t0 = *rb->current_tick;
+    bar_w = -1;
+}
+
+static void __attribute__((unused)) bar_step(uint32_t done, uint32_t total, unsigned col)
+{
+    if (!total || *rb->current_tick - bar_t0 < HZ / 4)
+        return;
+    int w = (int)((uint64_t)done * LCD_WIDTH / total);
+    if (w > LCD_WIDTH)
+        w = LCD_WIDTH;
+    if (w <= bar_w + 3 && bar_w >= 0)
+        return;
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    if (bar_w < 0) {
+        rb->lcd_set_foreground(LCD_RGBPACK(18, 18, 22));
+        rb->lcd_fillrect(0, LCD_HEIGHT - 4, LCD_WIDTH, 4);
+    }
+    rb->lcd_set_foreground(col);
+    rb->lcd_fillrect(0, LCD_HEIGHT - 4, w, 4);
+    rb->lcd_update_rect(0, LCD_HEIGHT - 4, LCD_WIDTH, 4);
+    bar_w = w;
+}
+
+/* ---- year vs year (2026-12-02) ----
+ * The crunch only notes which years have plays (cmp_seen). The two years
+ * are counted when the page first shows (cmp_compute): one pass over the
+ * log, like the week view's, into two counters per list entry. Songs and
+ * artists only the other year had join the list uncounted (ag_lookup mode
+ * 2), so the page is exact for as many songs as the list itself holds. */
+struct ystat {
+    int year;                   /* 0 = none */
+    long secs, plays;
+    int songs, artists;         /* distinct, as far as the list reaches */
+    bool full;                  /* the list ran out: songs shows "N+" */
+    int best_song_n, best_art_n;
+    char best_song[NAME_MAX_LEN], best_art[NAME_MAX_LEN];
+};
+static struct ystat cmp_a, cmp_b;
+static struct ystat *const cmp_cur = &cmp_a, *const cmp_prev = &cmp_b;
+static uint16_t *cmp_y;         /* [entry * 2 + year]: plays (stops at 65,535) */
+static int cmp_slots;           /* entries cmp_y covers; 0 = names not counted */
+static uint64_t cmp_years;      /* bit y - 2005: a play in year y */
+static int cmp_cur_y, cmp_prev_y;
+static bool cmp_ready;          /* an earlier year with plays: the page shows */
+static unsigned cmp_gen;        /* the crunch the counts belong to */
+
+/* the year of a stamp; the days of the last year asked for are cached */
+static long cy_d0 = 1, cy_d1 = 0;
+static int cy_y;
+static int cmp_year(unsigned long ts)
+{
+    long d = (long)(ts / 86400UL);
+    if (d < cy_d0 || d >= cy_d1) {
+        cy_y = year_of_ts(ts);
+        cy_d0 = days_from_civil(cy_y, 1, 1);
+        cy_d1 = days_from_civil(cy_y + 1, 1, 1);
+    }
+    return cy_y;
+}
+
+static void cmp_reset(void)
+{
+    cmp_years = 0;
+    cmp_ready = false;
+    cmp_cur_y = cmp_prev_y = 0;
+}
+
+/* every line, in the crunch: a play marks its year */
+static void cmp_seen(unsigned long ts, bool valid, unsigned long el_ms,
+                     unsigned long len_ms)
+{
+    if (!valid || !((len_ms == 0) || (el_ms * 2 >= len_ms) || (el_ms >= 240000UL)))
+        return;
+    int y = cmp_year(ts);
+    if (y >= 2005 && y < 2005 + 64)
+        cmp_years |= (uint64_t)1 << (y - 2005);
+}
+
+/* after the crunch: which two years the page compares */
+static void cmp_finish(void)
+{
+    int cur = 0, prev = 0;
+    if (filter_year) {
+        if (filter_year >= 2005 && filter_year < 2005 + 64
+            && ((cmp_years >> (filter_year - 2005)) & 1))
+            cur = filter_year;
+    } else {
+        for (int b = 63; b >= 0 && !cur; b--)
+            if ((cmp_years >> b) & 1)
+                cur = 2005 + b;
+    }
+    for (int b = cur - 2005 - 1; cur && b >= 0 && !prev; b--)
+        if ((cmp_years >> b) & 1)
+            prev = 2005 + b;
+    cmp_cur_y = cur;
+    cmp_prev_y = prev;
+    cmp_ready = cur && prev;
+}
+
+/* one more play of an entry in year k: its count there (0 = no entry) */
+static int cmp_add(struct ystat *s, int k, struct htable *t, const char *name, int *distinct)
+{
+    struct agg *e = ag_lookup(t, name, 2);
+    if (!e) {
+        s->full = true;
+        return 0;
+    }
+    uint16_t *c = &cmp_y[(size_t)(e - ag_items) * 2 + k];
+    if (*c < 0xFFFF)
+        (*c)++;
+    if (*c == 1)
+        (*distinct)++;
+    return *c;
+}
+
+/* the page's numbers: counted once per crunch, when it first shows.
+ * bar: the colour of the progress bar (0 = none). */
+static void cmp_compute(unsigned bar)
+{
+    if (cmp_gen == crunch_gen)
+        return;
+    cmp_gen = crunch_gen;
+    cmp_slots = 0;
+    rb->memset(&cmp_a, 0, sizeof cmp_a);
+    rb->memset(&cmp_b, 0, sizeof cmp_b);
+    cmp_a.year = cmp_cur_y;
+    cmp_b.year = cmp_prev_y;
+    if (!cmp_cur_y || src_scrob)
+        return;
+    cmp_y = aalloc(AG_YVY_BYTES(ag_cap));
+    if (cmp_y)
+        cmp_slots = ag_cap;
+    struct agg *best[2][2] = { { NULL, NULL }, { NULL, NULL } };
+    uint32_t total = fam_n ? fam_end[fam_n - 1] : 0;
+    unsigned long tm_sv_ts = tm_prev_ts;       /* own pass over the log */
+    unsigned tm_sv_c = tm_carry_ms;
+    tm_reset();
+    bar_start();
+    if (lrd_open_playback()) {
+        static char line[640];
+        char ab[NAME_MAX_LEN], tb[NAME_MAX_LEN], lb[NAME_MAX_LEN];
+        while (lrd_line(line, sizeof line)) {
+            if (line[0] == '#' || line[0] == '\0')
+                continue;
+            char *p = line;
+            unsigned long ts = parse_ul(p);
+            if (!(p = next_colon(p))) continue;
+            unsigned long el_ms = parse_ul(p);
+            if (!(p = next_colon(p))) continue;
+            unsigned long len_ms = parse_ul(p);
+            if (!(p = next_colon(p))) continue;
+            if (p[0] == '\0') continue;
+            bool valid = ts >= MIN_VALID_TS;
+            unsigned secs = tm_credit(ts, valid, el_ms);   /* every line, as the crunch */
+            if (bar)
+                bar_step(lrd_base, total, bar);
+            if (!valid)
+                continue;
+            int y = cmp_year(ts);
+            int k = y == cmp_a.year ? 0 : y == cmp_b.year ? 1 : -1;
+            if (k < 0)
+                continue;
+            struct ystat *s = k ? &cmp_b : &cmp_a;
+            s->secs += secs;
+            if (!((len_ms == 0) || (el_ms * 2 >= len_ms) || (el_ms >= 240000UL)))
+                continue;
+            s->plays++;
+            if (!cmp_slots)
+                continue;
+            ag_loc = lrd_line_off;      /* an entry added here is named by this line */
+            resolve_meta(p, ab, tb, lb);
+            int n = cmp_add(s, k, &t_track, tb, &s->songs);
+            if (n > s->best_song_n) {
+                s->best_song_n = n;
+                best[k][0] = ag_lookup(&t_track, tb, 0);
+            }
+            n = cmp_add(s, k, &t_artist, ab, &s->artists);
+            if (n > s->best_art_n) {
+                s->best_art_n = n;
+                best[k][1] = ag_lookup(&t_artist, ab, 0);
+            }
+        }
+        lrd_close();
+    }
+    ag_loc = LOC_NONE;
+    tm_prev_ts = tm_sv_ts;
+    tm_carry_ms = tm_sv_c;
+    for (int k = 0; k < 2; k++) {
+        struct ystat *s = k ? &cmp_b : &cmp_a;
+        rb->strlcpy(s->best_song, agg_name(best[k][0]), NAME_MAX_LEN);
+        rb->strlcpy(s->best_art, agg_name(best[k][1]), NAME_MAX_LEN);
+    }
+}
+
+/* a count the list could not hold all of: "1,536+" */
+static void cmp_plus(const struct ystat *s, char *v, int sz)
+{
+    if (s->full)
+        rb->strlcat(v, "+", sz);
+}
+
+/* change from a to b in % ("" when a is 0) */
+static void cmp_pct(long a, long b, char *out, int sz)
+{
+    if (a <= 0) {
+        out[0] = '\0';
+        return;
+    }
+    long d = (b - a) * 100 / a;
+    rb->snprintf(out, sz, "%s%ld%%", d > 0 ? "+" : "", d);
+}
+
 static long playback_parse(void)
 {
     if (!lrd_open_playback())
@@ -1294,6 +1794,11 @@ static long playback_parse(void)
     pardons_load();
     tm_reset();
     cov_reset();
+    cmp_reset();
+    crunch_gen++;
+    fam_n = 0;                   /* note the family's layout for line_at */
+    fam_rec = true;
+    fam_scrob = false;
 
     char line[640];
     long lines = 0;
@@ -1311,10 +1816,12 @@ static long playback_parse(void)
         if (!(p = next_colon(p))) continue;
         char *path = p;
         if (path[0] == '\0') continue;
+        ag_loc = lrd_line_off;   /* entries first seen here are named by this line */
 
         bool valid_ts = (ts >= MIN_VALID_TS);
         unsigned elapsed = tm_credit(ts, valid_ts, el_ms);   /* every line */
-        if (filter_year && (!valid_ts || year_of_ts(ts) != filter_year))
+        cmp_seen(ts, valid_ts, el_ms, len_ms);               /* its year has plays */
+        if (filter_year && (!valid_ts || cmp_year(ts) != filter_year))
             continue;
 
         char artist[NAME_MAX_LEN], title[NAME_MAX_LEN], album[NAME_MAX_LEN];
@@ -1329,32 +1836,22 @@ static long playback_parse(void)
             total_seconds += elapsed;
             bool night = valid_ts && (ts % 86400UL) / 3600UL < 5;
 
-            struct agg *a;
-            a = htable_get(&t_artist, artist);
+            struct agg *a, *aa;
+            aa = a = htable_get(&t_artist, artist);
             if (a) { a->count++; a->seconds += elapsed; if (night) a->night++; }
             a = htable_get(&t_track, title);
             if (a) {
                 a->count++; a->seconds += elapsed;
                 if (night) a->night++;
                 if (valid_ts && ts > a->last_ts) a->last_ts = ts;
+                a->loc = ag_loc;         /* its latest play: file, cover, playlist */
+                if (aa && !a->owner1) a->owner1 = (int)(aa - ag_items) + 1;
             }
             /* real albums when the database knows them; the artist bucket
              * keeps old logs of unknown files roughly useful */
             a = htable_get(&t_album, have_album ? album : artist);
             if (a) {
                 a->count++; a->seconds += elapsed;
-                /* remember this album's folder the first time we see it */
-                int ai = (int)(a - t_album.items);
-                if (album_dir && ai >= 0 && ai < album_dir_cap && album_dir[ai][0] == '\0') {
-                    const char *slash = rb->strrchr(path, '/');
-                    if (slash && slash != path) {
-                        int L = (int)(slash - path) + 1;   /* keep trailing '/' */
-                        if (L < ART_PATH_MAX) {
-                            rb->memcpy(album_dir[ai], path, L);
-                            album_dir[ai][L] = '\0';
-                        }
-                    }
-                }
             }
 
             if (valid_ts)
@@ -1369,7 +1866,7 @@ static long playback_parse(void)
                  * song; a pardoned line was the machine's failure */
                 total_skips++;
                 struct agg *a = htable_get(&t_track, title);
-                if (a) a->skips++;
+                if (a) ag_skip(a);
                 ACH_HOOK(ts, valid_ts, false, 0, artist, title);
             }
             /* not a play, but music was playing: its time counts */
@@ -1381,7 +1878,10 @@ static long playback_parse(void)
         }
     }
     lrd_close();
+    fam_rec = false;
+    ag_loc = LOC_NONE;
     cov_finish();
+    cmp_finish();
     return lines;
 }
 
@@ -1398,24 +1898,25 @@ static int agg_metric(const struct agg *a, int mode)
     }
 }
 
-/* selection-sort the top `topn` entries of a table by metric, into out[] */
+/* the top `topn` entries of a kind by metric, into out[]: best first, and
+ * among equals the one seen first in the log. One pass over the list. */
 static int top_n(struct htable *t, struct agg **out, int topn, int mode)
 {
     int got = 0;
-    for (int k = 0; k < topn; k++) {
-        int best = -1, best_val = 0;
-        for (int i = 0; i < t->n; i++) {
-            struct agg *a = &t->items[i];
-            int v = agg_metric(a, mode);
-            if (v <= 0) continue;
-            bool taken = false;
-            for (int j = 0; j < got; j++)
-                if (out[j] == a) { taken = true; break; }
-            if (taken) continue;
-            if (best < 0 || v > best_val) { best = i; best_val = v; }
+    if (topn <= 0)
+        return 0;
+    AG_EACH(a, t->kind) {
+        int v = agg_metric(a, mode);
+        if (v <= 0)
+            continue;
+        if (got == topn && v <= agg_metric(out[got - 1], mode))
+            continue;
+        int pos = got < topn ? got++ : topn - 1;
+        while (pos > 0 && agg_metric(out[pos - 1], mode) < v) {
+            out[pos] = out[pos - 1];
+            pos--;
         }
-        if (best < 0) break;
-        out[got++] = &t->items[best];
+        out[pos] = a;
     }
     return got;
 }
@@ -1531,7 +2032,9 @@ enum card_id {
     CARD_INTRO = 0,
     CARD_MINUTES,
     CARD_PLAYS,
+    CARD_TOPARTIST,  /* optional: your #1 artist (hidden until shown in Pages) */
     CARD_ARTISTS,
+    CARD_TOPSONG,    /* optional: your #1 song with its cover */
     CARD_SONGS,
     CARD_ALBUMS,
     CARD_CLOCK,      /* listening clock (restored by popular demand) */
@@ -1540,6 +2043,7 @@ enum card_id {
     CARD_LOYAL,      /* never skipped */
     CARD_REDIS,      /* rediscovery */
     CARD_YEAR,
+    CARD_COMPARE,    /* year vs year: skipped while the log has one year */
     CARD_HEAT,       /* every-day heatmap */
     CARD_TYPE,       /* listening personality */
 #ifdef WRAPPED_WITH_ACH
@@ -1566,8 +2070,12 @@ static const struct theme themes[N_CARDS] = {
                     LCD_RGBPACK(225,255,235), LCD_RGBPACK(130,245,175), LCD_RGBPACK(180,255,210) },
     /* plays   */ { LCD_RGBPACK( 78, 42,158), LCD_RGBPACK( 42, 78,188),
                     LCD_RGBPACK(240,235,255), LCD_RGBPACK(175,205,255), LCD_RGBPACK(210,200,255) },
+    /* top art */ { LCD_RGBPACK(150, 30, 80), LCD_RGBPACK( 70, 14, 52),
+                    LCD_RGBPACK(255,235,242), LCD_RGBPACK(255,170,195), LCD_RGBPACK(255,200,215) },
     /* artists */ { LCD_RGBPACK(190, 42, 96), LCD_RGBPACK(150, 28, 62),
                     LCD_RGBPACK(255,235,242), LCD_RGBPACK(255,170,195), LCD_RGBPACK(255,200,215) },
+    /* top song*/ { LCD_RGBPACK( 22, 60,150), LCD_RGBPACK( 12, 32, 92),
+                    LCD_RGBPACK(235,246,255), LCD_RGBPACK(160,215,255), LCD_RGBPACK(190,225,255) },
     /* tracks  */ { LCD_RGBPACK( 28, 82,178), LCD_RGBPACK( 20,150,190),
                     LCD_RGBPACK(235,246,255), LCD_RGBPACK(160,215,255), LCD_RGBPACK(190,225,255) },
     /* albums  */ { LCD_RGBPACK(190, 96, 18), LCD_RGBPACK(176,138, 20),
@@ -1584,6 +2092,8 @@ static const struct theme themes[N_CARDS] = {
                     LCD_RGBPACK(245,240,255), LCD_RGBPACK(200,180,250), LCD_RGBPACK(215,190,255) },
     /* year    */ { LCD_RGBPACK( 16, 64, 96), LCD_RGBPACK( 12, 34, 44),
                     LCD_RGBPACK(230,255,240), LCD_RGBPACK(120,245,165), LCD_RGBPACK( 95,235,140) },
+    /* compare */ { LCD_RGBPACK( 14, 62, 70), LCD_RGBPACK(  8, 30, 36),
+                    LCD_RGBPACK(230,252,250), LCD_RGBPACK(130,230,220), LCD_RGBPACK(120,225,205) },
     /* heat    */ { LCD_RGBPACK( 14, 58, 34), LCD_RGBPACK(  6, 22, 14),
                     LCD_RGBPACK(230,255,238), LCD_RGBPACK(120,240,160), LCD_RGBPACK(110,235,150) },
     /* type    */ { LCD_RGBPACK(158, 20,104), LCD_RGBPACK( 54, 12, 92),
@@ -1906,7 +2416,8 @@ static void fit_text(const char *s, int maxw, char *out, int outsz)
  * different cards until the owner re-picks. The intro, the outro and
  * the interactive cards (year, achievements) are structural and stay. */
 #define HIDE_DAT_PATH  "/.rockbox/wrapped_hide.dat"
-#define HIDE_DAT_MAGIC 0x57486431UL   /* "WHd1" */
+#define HIDE_DAT_MAGIC  0x57486432UL  /* "WHd2": with the two optional pages */
+#define HIDE_DAT_MAGIC1 0x57486431UL  /* "WHd1": the 16-page layout */
 static uint32_t hide_mask;
 
 static bool card_hideable(int idx)
@@ -1920,21 +2431,41 @@ static bool card_hideable(int idx)
     return true;
 }
 
-static bool card_hidden(int idx)
+/* hidden by you (Settings > Pages) */
+static bool card_user_hidden(int idx)
 {
     return card_hideable(idx) && ((hide_mask >> idx) & 1);
 }
 
+/* left out of the deck: hidden by you, or nothing to show */
+static bool card_hidden(int idx)
+{
+    return card_user_hidden(idx) || (idx == CARD_COMPARE && !cmp_ready);
+}
+
+#define HIDE_OPTIN ((1u << CARD_TOPARTIST) | (1u << CARD_TOPSONG))
+
+/* a WHd1 mask (16-page layout) in today's numbering: top artists and on moved */
+static uint32_t __attribute__((unused)) hide_v1(uint32_t v)
+{
+    return (v & 7u) | (((v >> 3) & 1u) << CARD_ARTISTS)
+         | (((v >> 4) & 0xFFu) << CARD_SONGS)       /* top songs .. year */
+         | ((v >> 12) << CARD_HEAT);                /* heat and on */
+}
+
 static void hide_load(void)
 {
-    hide_mask = 0;
+    hide_mask = HIDE_OPTIN;            /* the optional pages start hidden */
     int fd = rb->open(HIDE_DAT_PATH, O_RDONLY);
     if (fd < 0)
         return;
     uint32_t m = 0, v = 0;
-    if (rb->read(fd, &m, 4) == 4 && m == HIDE_DAT_MAGIC
-        && rb->read(fd, &v, 4) == 4)
-        hide_mask = v;
+    if (rb->read(fd, &m, 4) == 4 && rb->read(fd, &v, 4) == 4) {
+        if (m == HIDE_DAT_MAGIC)
+            hide_mask = v;
+        else if (m == HIDE_DAT_MAGIC1)
+            hide_mask = hide_v1(v) | HIDE_OPTIN;
+    }
     rb->close(fd);
 }
 
@@ -1971,7 +2502,9 @@ static bool spun_yes(const struct text_message *msg)
 static struct {
     uint8_t deck_open;      /* OPEN_*: what the deck shows on a multi-year log */
     uint8_t badge_bydate;   /* badge browser order: 1 = unlock date */
-    uint8_t spare[6];
+    uint8_t look;           /* 0 Classic, 1 Bold, 2 Poster (spun_look.h) */
+    uint8_t transition;     /* 0 Smooth (the morph), 1 Classic (the wipe) */
+    uint8_t spare[4];
 } spun_cfg;
 
 static void spun_cfg_load(void)
@@ -1987,6 +2520,10 @@ static void spun_cfg_load(void)
     if (spun_cfg.deck_open >= OPEN_N)
         spun_cfg.deck_open = OPEN_ASK;
     spun_cfg.badge_bydate = spun_cfg.badge_bydate ? 1 : 0;
+    if (spun_cfg.look > 2)
+        spun_cfg.look = 0;
+    if (spun_cfg.transition > 1)
+        spun_cfg.transition = 0;
 }
 
 static void spun_cfg_save(void)
@@ -2049,19 +2586,52 @@ static bool nav_button(int b)
            b == BUTTON_MENU || b == BUTTON_SELECT;
 }
 
-/* PLAY saves whatever card is on screen as a BMP in the device root
- * (rb->screen_dump is our own addition to the plugin API) */
+/* ---- saved pages ----
+ * Everything goes into /wrapped_cards under a name nothing has yet, so a
+ * page saved earlier is never overwritten: "<stem><ext>", then
+ * "<stem> 2<ext>", "<stem> 3<ext>"... */
+static void __attribute__((unused)) card_fresh(char *out, size_t sz,
+                                               const char *stem, const char *ext)
+{
+    rb->snprintf(out, sz, "/wrapped_cards/%s%s", stem, ext);
+    for (int n = 2; n < 10000 && (rb->file_exists(out) || rb->dir_exists(out)); n++)
+        rb->snprintf(out, sz, "/wrapped_cards/%s %d%s", stem, n, ext);
+}
+
+/* when a save happened: "2026-12-02 1914" (a player without a clock: "undated") */
+static void __attribute__((unused)) card_stamp(char *out, size_t sz)
+{
+    struct tm *tm = rb->get_time();
+    if (tm && tm->tm_year >= 100)
+        rb->snprintf(out, sz, "%04d-%02d-%02d %02d%02d", tm->tm_year + 1900,
+                     tm->tm_mon + 1, tm->tm_mday, tm->tm_hour, tm->tm_min);
+    else
+        rb->strlcpy(out, "undated", sz);
+}
+
+#ifdef HAVE_SCREENDUMP
+static bool card_bmp(const char *dst);
+#endif
+
+/* PLAY saves the page on screen: /wrapped_cards/card <when>.bmp
+ * (rb->screen_dump, our own addition to the plugin API, is the way out for
+ * screens card_bmp() does not write itself) */
 static void save_card(void)
 {
 #ifdef HAVE_SCREENDUMP
+    char when[24], stem[32], dst[MAX_PATH];
+    rb->mkdir("/wrapped_cards");
+    card_stamp(when, sizeof when);
+    rb->snprintf(stem, sizeof stem, "card %s", when);
+    card_fresh(dst, sizeof dst, stem, ".bmp");
 #ifdef HAVE_ADJUSTABLE_CPU_FREQ
     rb->cpu_boost(true);
 #endif
-    rb->screen_dump();
+    bool ok = card_bmp(dst);
 #ifdef HAVE_ADJUSTABLE_CPU_FREQ
     rb->cpu_boost(false);
 #endif
-    rb->splash(HZ * 2/3, "Saved as BMP (device root)");
+    rb->splash(HZ * 2/3, ok ? "Saved in /wrapped_cards" : "Could not save");
 #else
     rb->splash(HZ, "No screendump in this build");
 #endif
@@ -2102,14 +2672,78 @@ static bool dump_claim(const char *dst)
 }
 #endif
 
-/* render every card in its finished state and screendump each one;
- * "Save all cards" on the settings page */
+/* A page as a BMP, written straight to its place through a buffer that goes
+ * out only when full, so the disk gets a few large whole-sector pieces.
+ * screen_dump() writes 240 small pieces into a new file in the root folder,
+ * which then had to be found and renamed: 16-18 s a page on a hard-disk
+ * Video. The file is byte for byte screen_dump()'s (16-bit RGB565,
+ * bottom-up); other screens keep that route. */
+#ifdef HAVE_SCREENDUMP
+static bool card_bmp(const char *dst)
+{
+#if LCD_DEPTH == 16 && LCD_PIXELFORMAT == RGB565 && defined(ROCKBOX_LITTLE_ENDIAN)
+    struct viewport *vp = rb->lcd_set_viewport(NULL);
+    if (vp && vp->buffer && vp->buffer->fb_ptr) {
+        const fb_data *fb = vp->buffer->fb_ptr;
+        ptrdiff_t st = LCD_NATIVE_STRIDE(vp->buffer->stride);
+        const int row = LCD_WIDTH * 2;                      /* a multiple of 4 at 320 */
+        const unsigned long data = (unsigned long)row * LCD_HEIGHT, head = 54 + 12;
+        unsigned char *b = (unsigned char *)lrd_buf;        /* the log reader's buffer is idle */
+        const int cap = (int)sizeof(lrd_buf);               /* 16 KB: whole sectors of any size */
+        int n = 0;
+#define P16(v) do { b[n++] = (v) & 0xFF; b[n++] = ((v) >> 8) & 0xFF; } while (0)
+#define P32(v) do { P16((v) & 0xFFFF); P16(((v) >> 16) & 0xFFFF); } while (0)
+        b[n++] = 'B'; b[n++] = 'M';
+        P32(head + data); P32(0UL); P32(head);
+        P32(40UL); P32((unsigned long)LCD_WIDTH); P32((unsigned long)LCD_HEIGHT);
+        P16(1); P16(16); P32(3UL);                          /* 16 bits, BI_BITFIELDS */
+        P32(data); P32(0x0EC4UL); P32(0x0EC4UL); P32(3UL); P32(3UL);
+        P32(0xF800UL); P32(0x07E0UL); P32(0x001FUL);        /* red, green, blue masks */
+#undef P16
+#undef P32
+        int fd = rb->open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0)
+            return false;
+        bool ok = true;
+        for (int y = LCD_HEIGHT - 1; ok && y >= 0; y--) {   /* BMP rows go bottom up */
+            const unsigned char *p = (const unsigned char *)(fb + y * st);
+            int left = row;
+            while (ok && left > 0) {
+                int k = cap - n < left ? cap - n : left;
+                rb->memcpy(b + n, p, k);
+                n += k;
+                p += k;
+                left -= k;
+                if (n == cap) {                             /* full: out in one piece */
+                    ok = rb->write(fd, b, n) == n;
+                    n = 0;
+                }
+            }
+        }
+        if (ok && n)
+            ok = rb->write(fd, b, n) == n;
+        if (rb->close(fd) < 0)
+            ok = false;
+        return ok;
+    }
+#endif
+    rb->screen_dump();
+    return dump_claim(dst);
+}
+#endif /* HAVE_SCREENDUMP */
+
+/* render every card in its finished state and save each one;
+ * "Save all pages" on the settings page */
 static int draw_card(int idx, int dir);
 
 static void export_deck(void)
 {
 #ifdef HAVE_SCREENDUMP
+    char when[24], run[MAX_PATH - 16];
     rb->mkdir("/wrapped_cards");
+    card_stamp(when, sizeof when);
+    card_fresh(run, sizeof run, when, "");   /* this run's own folder */
+    rb->mkdir(run);
     export_mode = true;
 #ifdef HAVE_ADJUSTABLE_CPU_FREQ
     /* PortalPlayer targets idle at 24-30MHz; unboosted, each card takes
@@ -2124,10 +2758,9 @@ static void export_deck(void)
             continue;                    /* from the export too          */
         rb->splashf(0, "Saving page %d of %d...", ++nth, total);
         draw_card(i, 0);
-        rb->screen_dump();
-        char dst[40];
-        rb->snprintf(dst, sizeof(dst), "/wrapped_cards/card_%02d.bmp", i + 1);
-        if (dump_claim(dst))
+        char dst[MAX_PATH];
+        rb->snprintf(dst, sizeof(dst), "%s/card_%02d.bmp", run, i + 1);
+        if (card_bmp(dst))
             saved++;
         rb->button_clear_queue();        /* nav during export goes nowhere */
     }
@@ -2144,16 +2777,48 @@ static void export_deck(void)
 /* Push the fully-rendered back-buffer to the LCD. dir 0 = plain flush;
  * dir +1/-1 = reveal it as a vertical wipe in that direction (a cheap
  * transition: no re-render, just stream out columns of the new frame). */
+#ifdef WRAPPED_WITH_LOOKS
+static bool look_morph(void);      /* spun_look.h: the page morph */
+#endif
+/* ---- animation pacing ----
+ * A page's animation is a timeline of F frames, ft ticks apart. A player
+ * that draws a frame slower than that (the Video pushes every one through
+ * its video chip) skips ahead, so the animation takes the same time with
+ * fewer frames instead of several times longer. */
+static long anim_t0;
+static int __attribute__((unused)) anim_next(int fr, int F, int ft)
+{
+    long now = *rb->current_tick;
+    if (fr <= 0)
+        anim_t0 = now;          /* the first frame is up: the clock starts */
+    if (fr >= F)
+        return F + 1;
+    int want = (int)((now - anim_t0) / ft);
+    if (want > F)
+        want = F;
+    return want > fr + 1 ? want : fr + 1;
+}
+
 static void present_card(int dir)
 {
+#ifdef WRAPPED_WITH_LOOKS
+    if (dir != 0 && look_morph())   /* Bold / Poster: page morph */
+        return;
+#endif
     if (dir == 0) { rb->lcd_update(); return; }
+    /* a 24 px strip a tick; a player that pushes pixels slower takes wider
+     * strips, so the wipe lasts as long */
     const int step = 24;
-    int nstrips = (SCREEN_W + step - 1) / step;
-    for (int s = 0; s < nstrips; s++) {
-        int i = (dir > 0) ? s : (nstrips - 1 - s);
-        int x = i * step;
-        int w = (x + step > SCREEN_W) ? (SCREEN_W - x) : step;
-        rb->lcd_update_rect(x, 0, w, SCREEN_H);
+    long t0 = *rb->current_tick;
+    int done = 0;
+    while (done < SCREEN_W) {
+        int want = (int)(*rb->current_tick - t0 + 1) * step;
+        if (want < done + step)
+            want = done + step;
+        if (want > SCREEN_W)
+            want = SCREEN_W;
+        rb->lcd_update_rect(dir > 0 ? done : SCREEN_W - want, 0, want - done, SCREEN_H);
+        done = want;
         rb->sleep(1);
     }
 }
@@ -2161,6 +2826,72 @@ static void present_card(int dir)
 /* ============================================================
  *  Card rendering
  * ============================================================ */
+
+/* ---- listening type: four axes, 0..100, and where each tips ----
+ * 2026-12-02: devotee tips at 30% of plays on the top artist (was 45),
+ * and repeater is the share of plays going to the most-played tenth of
+ * the songs, tipping at 40 (was the share of plays that were replays,
+ * which is over 90% for anyone with a few weeks of log). */
+#define TYPE_MID_DEVOTEE   30
+#define TYPE_MID_REPEATER  40
+#define TYPE_MID_COMMITTED 78
+#define TYPE_MID_NIGHT      8
+#define TT_CAP 1024
+
+/* share (0..100) of all plays that went to the most-played tenth of the
+ * songs: favourites on repeat score high, plays spread over the library
+ * score low. A histogram of play counts, no sort. */
+static int __attribute__((unused)) top_tenth_share(void)
+{
+    static unsigned hist[TT_CAP];
+    rb->memset(hist, 0, sizeof hist);
+    long total = 0, big_sum = 0;
+    int n = 0, big_n = 0;
+    AG_EACH(a, K_TRACK) {
+        long c = a->count;
+        if (c <= 0)
+            continue;
+        n++;
+        total += c;
+        if (c >= TT_CAP) { big_n++; big_sum += c; }
+        else hist[c]++;
+    }
+    if (!total)
+        return 0;
+    int k = n / 10 > 0 ? n / 10 : 1;
+    long top = 0;
+    if (big_n) {                    /* the biggest first (rare: 1024+ plays) */
+        int take = big_n < k ? big_n : k;
+        top += big_sum * take / big_n;
+        k -= take;
+    }
+    for (int c = TT_CAP - 1; c > 0 && k > 0; c--) {
+        int take = (int)hist[c] < k ? (int)hist[c] : k;
+        top += (long)take * c;
+        k -= take;
+    }
+    return (int)(top * 100 / total);
+}
+
+static void __attribute__((unused)) type_axes(int val[4])
+{
+    struct agg *a1[1];
+    long total = total_plays + total_skips, night = 0;
+    for (int i = 0; i < 5; i++)
+        night += hour_hist[i];
+    val[0] = (total_plays && top_n(&t_artist, a1, 1, TOP_PLAYS) == 1)
+             ? (int)((long)a1[0]->count * 100 / total_plays) : 0;
+    /* repeater: favourites' share, or 2x the plays per song (a small
+     * library on constant repeat spreads its plays evenly) */
+    val[1] = 0;
+    if (total_plays && unique_tracks > 0) {
+        long pps = total_plays * 2 / unique_tracks;
+        int tt = top_tenth_share();
+        val[1] = tt > pps ? tt : (int)(pps > 100 ? 100 : pps);
+    }
+    val[2] = total ? (int)(total_plays * 100 / total) : 100;
+    val[3] = total_plays ? (int)(night * 100 / total_plays) : 0;
+}
 
 static int hero_band_y, hero_band_h;
 
@@ -2177,7 +2908,7 @@ static int animate_count(const struct theme *th, int cx, int oy, int cw, int ch,
         return 0;
     }
     int frames = 16;
-    for (int fr = 0; fr <= frames; fr++) {
+    for (int fr = 0; fr <= frames; fr = anim_next(fr, frames, 3)) {
         long val = ease_val(target, fr, frames);
         char b[24]; commafmt(val, b, sizeof b);
         repaint_band(th, hero_band_y, hero_band_h);
@@ -2210,7 +2941,7 @@ static const char *art_names[] = {
 static bool load_cover(const char *dir, int slot)
 {
     if (!dir || !dir[0]) return false;
-    char path[ART_PATH_MAX + 24];
+    char path[MAX_PATH + 24];
     int fmt = FORMAT_NATIVE | FORMAT_RESIZE | FORMAT_KEEP_ASPECT;
     for (unsigned k = 0; k < sizeof(art_names)/sizeof(art_names[0]); k++) {
         rb->snprintf(path, sizeof path, "%s%s", dir, art_names[k]);
@@ -2230,6 +2961,416 @@ static bool load_cover(const char *dir, int slot)
             return true;
     }
     return false;
+}
+
+/* ---- the optional spotlight pages (2026-12-02): your #1 artist and your
+ * #1 song, with a cover from the song's own file or its folder ---- */
+struct spot {
+    struct agg *top;            /* the #1 artist or song */
+    struct agg *by;             /* song: its artist */
+    struct agg *songs[3];       /* artist: their most played songs */
+    int nsongs;
+    int share;                  /* % of all plays */
+    const fb_data *bm;          /* the cover (NULL = none) */
+    int bw, bh;
+};
+
+/* the artist a song or album was first heard under (NULL: unknown) */
+static struct agg *agg_owner(const struct agg *a)
+{
+    if (!a || a->owner1 <= 0 || a->owner1 > ag_n)
+        return NULL;
+    return &ag_items[a->owner1 - 1];
+}
+
+/* up to n songs of artist ar, most played first */
+static int artist_songs(const struct agg *ar, struct agg **out, int n)
+{
+    int k = 0;
+    AG_EACH(a, K_TRACK) {
+        if (a->count <= 0 || agg_owner(a) != ar)
+            continue;
+        int pos;
+        if (k < n)
+            pos = k++;
+        else if (a->count > out[n - 1]->count)
+            pos = n - 1;
+        else
+            continue;
+        out[pos] = a;
+        while (pos > 0 && out[pos - 1]->count < out[pos]->count) {
+            struct agg *tmp = out[pos - 1];
+            out[pos - 1] = out[pos];
+            out[pos] = tmp;
+            pos--;
+        }
+    }
+    return k;
+}
+
+/* a big cover: the JPEG inside the file (MP3 / FLAC / M4A tags), else a cover
+ * image in the file's folder. The decode buffer comes from the memory the
+ * stats left over (no room: no cover), so small players keep their tables. */
+#define BIG_PX  96
+#define BIG_BUF (BIG_PX * BIG_PX * sizeof(fb_data) + 24 * 1024)   /* + ART_ROOM; measured: 1000 and 3000 px */
+static unsigned char *big_buf;
+static struct bitmap big_bm;
+#ifdef HAVE_ALBUMART
+static struct mp3entry big_id3;
+#endif
+
+/* a file's cover, at most px by px, into bm: the JPEG inside the file, else a
+ * cover image in its folder. buf (bufsz bytes) takes the picture and the
+ * decoder's working room (ART_ROOM on top of the picture). */
+#define ART_ROOM (24 * 1024)
+static bool art_decode(const char *path, int px, struct bitmap *bm,
+                       unsigned char *buf, size_t bufsz)
+{
+    int fmt = FORMAT_NATIVE | FORMAT_RESIZE | FORMAT_KEEP_ASPECT;
+#ifdef HAVE_ALBUMART
+    int fd = rb->open(path, O_RDONLY);
+    if (fd >= 0) {
+        bool ok = false;
+        rb->memset(&big_id3, 0, sizeof big_id3);
+        if (rb->get_metadata(&big_id3, fd, path) && big_id3.has_embedded_albumart
+            && (big_id3.albumart.type & AA_CLEAR_FLAGS_MASK) == AA_TYPE_JPG
+            && !(big_id3.albumart.type & (AA_FLAG_ID3_UNSYNC | AA_FLAG_VORBIS_BASE64))
+            && rb->lseek(fd, big_id3.albumart.pos, SEEK_SET) == big_id3.albumart.pos) {
+            bm->width = px;
+            bm->height = px;
+            bm->format = FORMAT_NATIVE;
+            bm->data = buf;
+            int ret = rb->read_jpeg_fd(fd, bm, bufsz, fmt, NULL);
+            ok = ret >= 0 && bm->width > 0 && bm->height > 0;
+        }
+        rb->close(fd);
+        if (ok)
+            return true;
+    }
+#endif
+    char dir[MAX_PATH], img[MAX_PATH + 16];
+    rb->strlcpy(dir, path, sizeof dir);
+    char *slash = rb->strrchr(dir, '/');
+    if (!slash)
+        return false;
+    slash[1] = '\0';
+    for (unsigned k = 0; k < sizeof(art_names) / sizeof(art_names[0]); k++) {
+        rb->snprintf(img, sizeof img, "%s%s", dir, art_names[k]);
+        bm->width = px;
+        bm->height = px;
+        bm->format = FORMAT_NATIVE;
+        bm->data = buf;
+        const char *ext = rb->strrchr(art_names[k], '.');
+        bool jpg = ext && (!rb->strcasecmp(ext, ".jpg") || !rb->strcasecmp(ext, ".jpeg"));
+        int ret = jpg ? rb->read_jpeg_file(img, bm, bufsz, fmt, NULL)
+                      : rb->read_bmp_file(img, bm, bufsz, fmt, NULL);
+        if (ret >= 0 && bm->width > 0 && bm->height > 0)
+            return true;
+    }
+    return false;
+}
+
+static bool big_art(const char *path)
+{
+    return big_buf && art_decode(path, BIG_PX, &big_bm, big_buf, BIG_BUF);
+}
+
+/* Top albums' thumbnails for the albums shown: decoded once per crunch, with
+ * working room borrowed for the moment (none to borrow: a folder's .bmp
+ * cover still fits as it is) */
+#define THUMB_N 5
+static unsigned thumb_gen;
+static const struct agg *thumb_for[THUMB_N];
+static bool thumb_ok[THUMB_N];
+
+static void __attribute__((unused)) album_thumbs(struct agg *const *list, int n,
+                                                 const struct bitmap **covers,
+                                                 unsigned bar)
+{
+    bool same = thumb_gen == crunch_gen;
+    for (int i = 0; i < THUMB_N; i++)
+        if (thumb_for[i] != (i < n ? list[i] : NULL))
+            same = false;
+    if (!same) {
+        thumb_gen = crunch_gen;
+        static char path[MAX_PATH];
+        size_t mark = abuf_used;
+        size_t sz = ART_PX * ART_PX * sizeof(fb_data) + ART_ROOM;
+        unsigned char *buf = aalloc(sz);
+        bar_start();
+        for (int i = 0; i < THUMB_N; i++) {
+            if (bar && i)
+                bar_step((uint32_t)i, THUMB_N, bar);
+            thumb_for[i] = i < n ? list[i] : NULL;
+            thumb_ok[i] = false;
+            if (i >= n || !agg_path(list[i], path, sizeof path))
+                continue;
+            struct bitmap bm;
+            if (buf && art_decode(path, ART_PX, &bm, buf, sz)) {
+                rb->memcpy(art_data[i], bm.data,
+                           (size_t)bm.width * bm.height * sizeof(fb_data));
+                art_bm[i] = bm;
+                art_bm[i].data = (unsigned char *)art_data[i];
+                thumb_ok[i] = true;
+            } else if (!buf) {
+                char *s = rb->strrchr(path, '/');
+                if (s) {
+                    s[1] = '\0';
+                    thumb_ok[i] = load_cover(path, i);
+                }
+            }
+        }
+        abuf_used = mark;
+    }
+    for (int i = 0; i < n && i < THUMB_N; i++)
+        covers[i] = thumb_ok[i] ? &art_bm[i] : NULL;
+}
+
+/* the two pages' covers, decoded once per crunch (0 = the artist page: their
+ * top song; 1 = the top song) */
+static unsigned spot_gen;
+static fb_data *spot_px[2];                  /* in the work buffer, per crunch */
+static int spot_w[2], spot_h[2];             /* 0 = no cover */
+
+static void spot_covers(unsigned bar)
+{
+    if (spot_gen == crunch_gen)
+        return;
+    spot_gen = crunch_gen;
+    static char path[MAX_PATH];
+    struct agg *cov[2] = { NULL, NULL }, *a1[1];
+    spot_w[0] = spot_w[1] = spot_h[0] = spot_h[1] = 0;
+    /* the two covers stay for this crunch; the decode buffer only for now */
+    fb_data *px = aalloc(2 * BIG_PX * BIG_PX * sizeof(fb_data));
+    if (!px)
+        return;
+    spot_px[0] = px;
+    spot_px[1] = px + BIG_PX * BIG_PX;
+    size_t mark = abuf_used;
+    big_buf = aalloc(BIG_BUF);
+    if (!big_buf)
+        return;
+    if (top_n(&t_artist, a1, 1, TOP_PLAYS) == 1)
+        artist_songs(a1[0], &cov[0], 1);
+    if (top_n(&t_track, a1, 1, TOP_PLAYS) == 1)
+        cov[1] = a1[0];
+    bar_start();
+    for (int k = 0; k < 2; k++) {
+        if (bar && k)
+            bar_step(1, 2, bar);
+        if (k == 1 && cov[1] == cov[0]) {        /* the same song: same cover */
+            spot_w[1] = spot_w[0];
+            spot_h[1] = spot_h[0];
+            rb->memcpy(spot_px[1], spot_px[0], BIG_PX * BIG_PX * sizeof(fb_data));
+            break;
+        }
+        if (agg_path(cov[k], path, sizeof path) && big_art(path)) {
+            spot_w[k] = big_bm.width;
+            spot_h[k] = big_bm.height;
+            rb->memcpy(spot_px[k], big_bm.data,
+                       (size_t)spot_w[k] * spot_h[k] * sizeof(fb_data));
+        }
+    }
+    abuf_used = mark;                        /* the decode buffer is free again */
+    big_buf = NULL;
+}
+
+static void spot_data(bool song, struct spot *s, unsigned bar)
+{
+    rb->memset(s, 0, sizeof *s);
+    struct agg *a1[1];
+    if (top_n(song ? &t_track : &t_artist, a1, 1, TOP_PLAYS) != 1)
+        return;
+    s->top = a1[0];
+    s->share = total_plays ? (int)((long)s->top->count * 100 / total_plays) : 0;
+    if (song)
+        s->by = agg_owner(s->top);
+    else
+        s->nsongs = artist_songs(s->top, s->songs, 3);
+    spot_covers(bar);
+    int k = song ? 1 : 0;
+    if (spot_w[k] > 0) {
+        s->bm = spot_px[k];
+        s->bw = spot_w[k];
+        s->bh = spot_h[k];
+    }
+}
+
+static void spot_hours(unsigned secs, char *b, int sz)
+{
+    char n[16];
+    if (secs >= 7200) {
+        commafmt(secs / 3600, n, sizeof n);
+        rb->snprintf(b, sz, "%s hours", n);
+    } else {
+        commafmt(secs / 60, n, sizeof n);
+        rb->snprintf(b, sz, "%s minutes", n);
+    }
+}
+
+static void spot_put(int x, int y, const char *s, unsigned col)
+{
+    rb->lcd_setfont(body_font);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    rb->lcd_set_foreground(col);
+    rb->lcd_putsxy(x, y, s);
+}
+
+/* the Classic look */
+static int draw_spotlight(const struct theme *th, int idx, int dir)
+{
+    bool song = idx == CARD_TOPSONG;
+    struct spot s;
+    spot_data(song, &s, th->accent);
+    fill_gradient(th);
+    kicker(22, song ? "YOUR TOP SONG" : "YOUR TOP ARTIST", th->accent);
+    accent_underline(th, 43);
+    if (!s.top) {
+        center_text(112, "No plays logged yet", COL_TEXT_LIGHT);
+        page_dots(idx, th);
+        present_card(dir);
+        return 0;
+    }
+    int x = 16, y = 56;
+    if (s.bm) {
+        rb->lcd_set_drawmode(DRMODE_SOLID);
+        rb->lcd_bitmap(s.bm, 16 + (BIG_PX - s.bw) / 2, 56 + (BIG_PX - s.bh) / 2, s.bw, s.bh);
+        x = 16 + BIG_PX + 12;
+    }
+    char f[64], b[64], n1[16];
+    int w = SCREEN_W - 16 - x;
+    fit_text(agg_name(s.top), w, f, sizeof f);
+    spot_put(x, y, f, COL_TEXT_LIGHT);
+    y += 20;
+    if (song && s.by) {
+        fit_text(agg_name(s.by), w, f, sizeof f);
+        spot_put(x, y, f, th->accent);
+        y += 20;
+    }
+    commafmt(s.top->count, n1, sizeof n1);
+    rb->snprintf(b, sizeof b, "%s plays", n1);
+    spot_put(x, y, b, COL_TEXT_LIGHT);
+    y += 18;
+    rb->snprintf(b, sizeof b, "%d%% of all plays", s.share);
+    spot_put(x, y, b, COL_TEXT_DIM);
+    y += 18;
+    spot_hours(s.top->seconds, b, sizeof b);
+    spot_put(x, y, b, COL_TEXT_DIM);
+    for (int i = 0; i < s.nsongs; i++) {
+        int yy = 56 + BIG_PX + 12 + i * 18, cw, ch;
+        commafmt(s.songs[i]->count, n1, sizeof n1);
+        rb->lcd_setfont(body_font);
+        rb->lcd_getstringsize(n1, &cw, &ch);
+        rb->snprintf(b, sizeof b, "%d", i + 1);
+        spot_put(16, yy, b, th->accent);
+        fit_text(agg_name(s.songs[i]), SCREEN_W - 16 - cw - 10 - 34, f, sizeof f);
+        spot_put(34, yy, f, COL_TEXT_LIGHT);
+        spot_put(SCREEN_W - 16 - cw, yy, n1, COL_TEXT_DIM);
+    }
+    page_dots(idx, th);
+    present_card(dir);
+    return 0;
+}
+
+/* Settings > Favourites playlist: your most played songs, from their files,
+ * in your playlist folder. Only "Spun favourites[ YEAR].m3u8" is written. */
+#define FAV_N 100
+static void fav_playlist(void)
+{
+    static struct agg *top[FAV_N];
+    static char fp[MAX_PATH];
+    int n = top_n(&t_track, top, FAV_N, TOP_PLAYS);
+    if (n <= 0) {
+        rb->splash(HZ, "No plays logged yet");
+        return;
+    }
+    rb->splash(0, "Saving playlist...");
+    char dir[MAX_PATH], name[48], out[MAX_PATH + 48];
+    const char *cat = (const char *)rb->global_settings->playlist_catalog_dir;
+    rb->strlcpy(dir, (cat && cat[0]) ? cat : "/Playlists", sizeof dir);
+    int dl = rb->strlen(dir);
+    if (dl > 1 && dir[dl - 1] == '/')
+        dir[dl - 1] = '\0';
+    rb->mkdir(dir);
+    if (filter_year)
+        rb->snprintf(name, sizeof name, "Spun favourites %d.m3u8", filter_year);
+    else
+        rb->strlcpy(name, "Spun favourites.m3u8", sizeof name);
+    rb->snprintf(out, sizeof out, "%s/%s", dir, name);
+    int fd = rb->open(out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        rb->splash(HZ * 2, "Could not save the playlist");
+        return;
+    }
+    int written = 0;
+    for (int i = 0; i < n; i++) {
+        if (!agg_path(top[i], fp, sizeof fp) || !rb->file_exists(fp))
+            continue;
+        rb->fdprintf(fd, "%s\n", fp);
+        written++;
+    }
+    rb->close(fd);
+    rb->splashf(HZ * 2, "%d %s saved as %s", written, written == 1 ? "song" : "songs", name);
+}
+
+/* Year vs year, the Classic look */
+static void cmp_right(int xr, int y, const char *s, unsigned col)
+{
+    int w, h;
+    rb->lcd_setfont(body_font);
+    rb->lcd_getstringsize(s, &w, &h);
+    spot_put(xr - w, y, s, col);
+}
+
+static int draw_compare(const struct theme *th, int idx, int dir)
+{
+    cmp_compute(th->accent);
+    const struct ystat *a = cmp_prev, *b = cmp_cur;
+    char k[32], v1[16], v2[16], pc[16], f[64];
+    fill_gradient(th);
+    rb->snprintf(k, sizeof k, "%d VS %d", b->year, a->year);
+    kicker(22, k, th->accent);
+    accent_underline(th, 43);
+    rb->snprintf(v1, sizeof v1, "%d", a->year);
+    rb->snprintf(v2, sizeof v2, "%d", b->year);
+    cmp_right(176, 54, v1, COL_TEXT_DIM);
+    cmp_right(250, 54, v2, COL_TEXT_DIM);
+    static const char *lab[3] = { "Minutes", "Plays", "Songs" };
+    long va[3] = { a->secs / 60, a->plays, a->songs };
+    long vb[3] = { b->secs / 60, b->plays, b->songs };
+    int rows = cmp_slots ? 3 : 2;           /* no tables: no song counts */
+    for (int i = 0; i < rows; i++) {
+        int y = 74 + i * 20;
+        spot_put(16, y, lab[i], th->accent);
+        commafmt(va[i], v1, sizeof v1);
+        commafmt(vb[i], v2, sizeof v2);
+        if (i == 2) {
+            cmp_plus(a, v1, sizeof v1);
+            cmp_plus(b, v2, sizeof v2);
+        }
+        cmp_right(176, y, v1, COL_TEXT_LIGHT);
+        cmp_right(250, y, v2, COL_TEXT_LIGHT);
+        cmp_pct(va[i], vb[i], pc, sizeof pc);
+        cmp_right(SCREEN_W - 16, y, pc, COL_TEXT_DIM);
+    }
+    static const char *nlab[2] = { "Top artist", "Top song" };
+    const char *na[2] = { a->best_art, a->best_song };
+    const char *nb[2] = { b->best_art, b->best_song };
+    for (int i = 0; cmp_slots && i < 2; i++) {
+        int y = 140 + i * 40;
+        spot_put(16, y, nlab[i], th->accent);
+        rb->snprintf(v1, sizeof v1, "%d", a->year);
+        spot_put(16, y + 17, v1, COL_TEXT_DIM);
+        fit_text(na[i], 100, f, sizeof f);
+        spot_put(54, y + 17, f, COL_TEXT_LIGHT);
+        rb->snprintf(v2, sizeof v2, "%d", b->year);
+        spot_put(164, y + 17, v2, COL_TEXT_DIM);
+        fit_text(nb[i], 100, f, sizeof f);
+        spot_put(202, y + 17, f, COL_TEXT_LIGHT);
+    }
+    page_dots(idx, th);
+    present_card(dir);
+    return 0;
 }
 
 /* one row of a top-N list; if `cover` is set it replaces the rank badge */
@@ -2280,12 +3421,18 @@ static int draw_top_list(const struct theme *th, struct htable *t,
                          const char *kick, int mode, int idx, int dir,
                          bool with_art, const char *empty)
 {
+    /* the list and its covers first: decoding covers can take a moment on a
+     * slow player, and its progress bar belongs on the page still up */
+    struct agg *list[5];
+    int n = top_n(t, list, 5, mode);
+    const struct bitmap *covers[5] = { 0 };
+    if (with_art)
+        album_thumbs(list, n, covers, th->accent);
+
     fill_gradient(th);
     kicker(22, kick, th->accent);
     accent_underline(th, 43);
 
-    struct agg *list[5];
-    int n = top_n(t, list, 5, mode);
     if (n == 0) {
         center_text(112, empty, COL_TEXT_LIGHT);
         page_dots(idx, th);
@@ -2299,25 +3446,15 @@ static int draw_top_list(const struct theme *th, struct htable *t,
     page_dots(idx, th);
     present_card(dir);                 /* reveal the full card, then grow rows */
 
-    /* look up a cover thumbnail for each entry (album card only) */
-    const struct bitmap *covers[5] = { 0 };
-    if (with_art && album_dir) {
-        for (int i = 0; i < n; i++) {
-            int ai = (int)(list[i] - t->items);
-            if (ai >= 0 && ai < album_dir_cap && load_cover(album_dir[ai], i))
-                covers[i] = &art_bm[i];
-        }
-    }
-
     int base = 8, F = (n - 1) * 2 + base;
-    for (int fr = export_mode ? F : 0; fr <= F; fr++) {
+    for (int fr = export_mode ? F : 0; fr <= F; fr = anim_next(fr, F, 2)) {
         repaint_band(th, y0 - 2, n * rh + 4);
         for (int i = 0; i < n; i++) {
             int lp = fr - i * 2;
             if (lp <= 0) continue;
             int frac = lp >= base ? 256 : lp * 256 / base;
             int v = agg_metric(list[i], mode);
-            list_row(th, y0 + i * rh, i + 1, list[i]->name, v, maxv, frac, covers[i]);
+            list_row(th, y0 + i * rh, i + 1, agg_name(list[i]), v, maxv, frac, covers[i]);
         }
         rb->lcd_update_rect(0, y0 - 2, SCREEN_W, n * rh + 4);
         int btn = rb->button_get_w_tmo(HZ / 60);
@@ -2325,7 +3462,7 @@ static int draw_top_list(const struct theme *th, struct htable *t,
             repaint_band(th, y0 - 2, n * rh + 4);
             for (int i = 0; i < n; i++) {
                 int v = agg_metric(list[i], mode);
-                list_row(th, y0 + i * rh, i + 1, list[i]->name, v, maxv, 256, covers[i]);
+                list_row(th, y0 + i * rh, i + 1, agg_name(list[i]), v, maxv, 256, covers[i]);
             }
             rb->lcd_update_rect(0, y0 - 2, SCREEN_W, n * rh + 4);
             return btn;
@@ -2614,8 +3751,17 @@ static int draw_week_card(int wi, int dir)
     return animate_count(th, SCREEN_W/2, hero_band_y, cw, ch, sw, w.mins);
 }
 
+#include "spun_look.h"
+
 static int draw_card_body(int idx, int dir)
 {
+#ifdef SPUN_LOOKS
+    {   /* Bold / Poster draw the page if they can; else it's Classic */
+        int lr = 0;
+        if (look_page(idx, dir, &lr))
+            return lr;
+    }
+#endif
     const struct theme *th = &themes[idx];
     char buf[40], buf2[64];
     int ret = 0;
@@ -2680,6 +3826,11 @@ static int draw_card_body(int idx, int dir)
         present_card(dir);
         return animate_count(th, SCREEN_W/2, hero_band_y, cw, ch, sw, total_plays);
     }
+    case CARD_TOPARTIST:
+    case CARD_TOPSONG:
+        return draw_spotlight(th, idx, dir);
+    case CARD_COMPARE:
+        return draw_compare(th, idx, dir);
     case CARD_ARTISTS:
         return draw_top_list(th, &t_artist, "TOP ARTISTS", TOP_PLAYS, idx, dir,
                              false, "No plays logged yet");
@@ -2709,13 +3860,13 @@ static int draw_card_body(int idx, int dir)
         struct agg *na[1];
         if (top_n(&t_artist, na, 1, TOP_NIGHT) == 1) {
             char fb[64];
-            rb->snprintf(buf2, sizeof buf2, "usually %s", na[0]->name);
+            rb->snprintf(buf2, sizeof buf2, "usually %s", agg_name(na[0]));
             fit_text(buf2, SCREEN_W - 24, fb, sizeof fb);
             center_text(178, fb, COL_TEXT_LIGHT);
         }
         if (top_n(&t_track, na, 1, TOP_NIGHT) == 1) {
             char fb[64];
-            rb->snprintf(buf2, sizeof buf2, "on repeat: %s", na[0]->name);
+            rb->snprintf(buf2, sizeof buf2, "on repeat: %s", agg_name(na[0]));
             fit_text(buf2, SCREEN_W - 24, fb, sizeof fb);
             center_text(198, fb, COL_TEXT_DIM);
         }
@@ -2737,7 +3888,7 @@ static int draw_card_body(int idx, int dir)
         page_dots(idx, th);
         present_card(dir);
         int F = 14;
-        for (int fr = export_mode ? F : 0; fr <= F; fr++) {
+        for (int fr = export_mode ? F : 0; fr <= F; fr = anim_next(fr, F, 2)) {
             int frac = fr * 256 / F;
             repaint_band(th, base - maxh - 2, maxh + 22);
             for (int i = 0; i < 24; i++) {
@@ -2779,13 +3930,13 @@ static int draw_card_body(int idx, int dir)
         if (top_n(&t_track, slist, 1, TOP_SKIPS) == 1) {
             char nb[48];
             center_text(176, "most skipped", COL_TEXT_DIM);
-            fit_text(slist[0]->name, SCREEN_W - 24, nb, sizeof nb);
+            fit_text(agg_name(slist[0]), SCREEN_W - 24, nb, sizeof nb);
             center_text(196, nb, COL_TEXT_LIGHT);
         }
         page_dots(idx, th);
         present_card(dir);
         int frames = 14;
-        for (int fr = export_mode ? frames : 0; fr <= frames; fr++) {
+        for (int fr = export_mode ? frames : 0; fr <= frames; fr = anim_next(fr, frames, 3)) {
             int val = (int)ease_val(pct, fr, frames);
             rb->snprintf(buf, sizeof buf, "%d", val);
             repaint_band(th, oy - 2, ch + sw + 6);
@@ -2850,7 +4001,7 @@ static int draw_card_body(int idx, int dir)
         page_dots(idx, th);
         present_card(dir);
         int frames = 14;
-        for (int fr = export_mode ? frames : 0; fr <= frames; fr++) {
+        for (int fr = export_mode ? frames : 0; fr <= frames; fr = anim_next(fr, frames, 3)) {
             int val = (int)ease_val(pct, fr, frames);
             rb->snprintf(buf, sizeof buf, "%d", val);
             repaint_band(th, oy - 2, ch + sw + 6);
@@ -2929,7 +4080,7 @@ static int draw_card_body(int idx, int dir)
             int by, bm, bd;
             civil_from_days(best_day, &by, &bm, &bd);
             rb->snprintf(buf2, sizeof buf2,
-                         "brightest square: %uh %02um on %s %d",
+                         "best day: %uh %02um on %s %d",
                          best / 60, best % 60, month_abbr[bm], bd);
             center_text(158, buf2, COL_TEXT_LIGHT);
         }
@@ -2941,27 +4092,18 @@ static int draw_card_body(int idx, int dir)
         accent_underline(th, 43);
 
         /* axis values, 0..100 */
-        struct agg *a1[1];
-        long total = total_plays + total_skips;
-        long night = 0;
-        for (int i = 0; i < 5; i++) night += hour_hist[i];
         int val[4];
-        val[0] = (total_plays && top_n(&t_artist, a1, 1, TOP_PLAYS) == 1)
-                 ? (int)((long)a1[0]->count * 100 / total_plays) : 0;
-        val[1] = total_plays
-                 ? (int)((total_plays - unique_tracks) * 100 / total_plays) : 0;
-        val[2] = total ? (int)(total_plays * 100 / total) : 100;
-        val[3] = total_plays ? (int)(night * 100 / total_plays) : 0;
+        type_axes(val);
 
         static const struct {
             const char *lo, *hi;   /* pole labels, low / high side       */
             char        lc, hc;    /* pole letters for the 4-letter code */
             int         mid;       /* value >= mid tips to the high pole */
         } axis[4] = {
-            { "roamer",   "devotee",   'R', 'D', 45 },
-            { "explorer", "repeater",  'E', 'F', 55 },
-            { "sampler",  "committed", 'S', 'C', 78 },
-            { "daylight", "night owl", 'L', 'N',  8 },
+            { "roamer",   "devotee",   'R', 'D', TYPE_MID_DEVOTEE },
+            { "explorer", "repeater",  'E', 'F', TYPE_MID_REPEATER },
+            { "sampler",  "committed", 'S', 'C', TYPE_MID_COMMITTED },
+            { "daylight", "night owl", 'L', 'N', TYPE_MID_NIGHT },
         };
         /* indexed by (devotee<<3)|(repeater<<2)|(committed<<1)|nightowl */
         static const char *type_name[16] = {
@@ -2990,7 +4132,7 @@ static int draw_card_body(int idx, int dir)
 
         const int TX0 = 104, TX1 = 216, ROWY = 62, ROWH = 30;
         int F = 14;
-        for (int fr = export_mode ? F : 0; fr <= F; fr++) {
+        for (int fr = export_mode ? F : 0; fr <= F; fr = anim_next(fr, F, 3)) {
             repaint_band(th, ROWY - 10, 4 * ROWH);
             for (int i = 0; i < 4; i++) {
                 int yr = ROWY + i * ROWH;
@@ -3055,7 +4197,7 @@ static int draw_card_body(int idx, int dir)
         center_text(y, buf2, COL_TEXT_LIGHT); y += 24;
         if (top_n(&t_artist, a, 1, TOP_PLAYS) == 1) {
             char fb[64];
-            rb->snprintf(buf2, sizeof buf2, "#1 artist: %s", a[0]->name);
+            rb->snprintf(buf2, sizeof buf2, "#1 artist: %s", agg_name(a[0]));
             fit_text(buf2, SCREEN_W - 24, fb, sizeof fb);
             center_text(y, fb, th->accent);
         }
@@ -3115,6 +4257,10 @@ static int draw_card(int idx, int dir)
  * adjacent weeks), MENU backs out. Returns SYS_USB_CONNECTED or 0. */
 static int week_browse(void)
 {
+#ifdef SPUN_LOOKS
+    if (spun_cfg.look != LOOK_CLASSIC && look_fonts_ok((1u << LF_N) - 1))
+        return look_week_browse();
+#endif
     const struct theme *th = &themes[CARD_YEAR];
     int cursor = year_cur_week();
     if (cursor < 0) cursor = 0;
@@ -3199,7 +4345,7 @@ static void wrapped_font_init(void)
 }
 
 /* capacities picked by wrapped_load_data, reused by wrapped_reload */
-static int g_cap_trk, g_cap_art, g_cap_alb;
+static int g_cap;               /* list entries (songs + artists + albums) */
 
 static bool wrapped_reload(void);
 
@@ -3218,12 +4364,9 @@ static bool wrapped_quiet;
  * that redraws in full, so clearing first is free. */
 static void load_msg(const char *msg)
 {
-    if (wrapped_quiet) {
-        /* the watcher, at boot and after every plugin: over whatever is
-         * on screen, as before v2 (the clear read as a black screen) */
-        rb->splashf(0, "%s", msg);
-        return;
-    }
+    if (wrapped_quiet)
+        return;     /* the watcher reads on its own thread, behind the
+                     * menu: nothing of it may touch the screen */
     rb->lcd_clear_display();
     rb->lcd_update();
     rb->splashf(0, "%s", msg);
@@ -3246,23 +4389,27 @@ static bool wrapped_load_data(bool ask_year)
     dbmap_init();
     abuf_floor = abuf_used;
 
-    /* scale capacities to the memory that's left */
-    int cap_trk = 4000, cap_art = 1500, cap_alb = 1500;
-    day_cap = 1500;
-    size_t need;
-    for (;;) {
-        need  = (size_t)cap_trk * sizeof(struct agg) + (size_t)next_pow2(cap_trk*2) * 4;
-        need += (size_t)cap_art * sizeof(struct agg) + (size_t)next_pow2(cap_art*2) * 4;
-        need += (size_t)cap_alb * sizeof(struct agg) + (size_t)next_pow2(cap_alb*2) * 4;
-        need += (size_t)day_cap * sizeof(struct daycount);
-        need += (size_t)cap_alb * ART_PATH_MAX;
-        if (need <= abuf_sz - abuf_floor || cap_trk <= 200)
-            break;
-        cap_trk /= 2; cap_art /= 2; cap_alb /= 2; day_cap /= 2;
+    /* the list takes what the player has left: all but the days table and
+     * what the spotlight pages borrow later for two covers and decoding.
+     * Per entry: itself, its index slots, and Year vs year's two counters. */
+    {
+        size_t avail = abuf_sz - abuf_floor;
+        day_cap = avail > 1024 * 1024 ? 3660 : avail > 300 * 1024 ? 1830 : 750;
+        size_t fixed = (size_t)day_cap * sizeof(struct daycount)
+                     + 2 * BIG_PX * BIG_PX * sizeof(fb_data) + BIG_BUF + 8 * 1024;
+        size_t room = avail > fixed ? avail - fixed : 0;
+        long cap = (long)(room / (sizeof(struct agg) + 7));
+        if (cap > 65534) {              /* past 16-bit slots: 4-byte ones */
+            cap = (long)(room / (sizeof(struct agg) + 9));
+            if (cap < 65535)
+                cap = 65534;
+        }
+        while (cap > 200 && AG_BYTES(cap) + AG_YVY_BYTES(cap) > room)
+            cap -= cap / 64 + 1;
+        if (cap < 200)
+            cap = 200;
+        g_cap = (int)cap;
     }
-    g_cap_trk = cap_trk;
-    g_cap_art = cap_art;
-    g_cap_alb = cap_alb;
 
     load_msg("Loading...");
 
@@ -3338,28 +4485,19 @@ static bool wrapped_reload_once(void)
 {
     abuf_used = abuf_floor;      /* keep the dbmap, rebuild everything above */
 
-    rb->memset(&t_artist, 0, sizeof(t_artist));
-    rb->memset(&t_track,  0, sizeof(t_track));
-    rb->memset(&t_album,  0, sizeof(t_album));
     rb->memset(hour_hist, 0, sizeof(hour_hist));
     rb->memset(week_secs, 0, sizeof(week_secs));
     total_plays = total_skips = total_seconds = 0;
     ts_min = ts_max = 0;
     day_n = 0;
 
-    if (!htable_init(&t_track, g_cap_trk) ||
-        !htable_init(&t_artist, g_cap_art) ||
-        !htable_init(&t_album, g_cap_alb)) {
+    if (!ag_init(g_cap)) {
         rb->splash(HZ*2, "Spun: out of memory");
         return false;
     }
     days = aalloc((size_t)day_cap * sizeof(struct daycount));
     if (!days) { rb->splash(HZ*2, "Spun: out of memory"); return false; }
 
-    /* per-album folder cache for cover-art lookup (optional; art off if it fails) */
-    album_dir_cap = g_cap_alb;
-    album_dir = aalloc((size_t)g_cap_alb * ART_PATH_MAX);
-    if (!album_dir) album_dir_cap = 0;
 
     long n;
     if (src_scrob) {
@@ -3395,8 +4533,8 @@ static bool wrapped_reload_once(void)
     }
 
     unique_tracks = 0;
-    for (int i = 0; i < t_track.n; i++)
-        if (t_track.items[i].count > 0) unique_tracks++;
+    AG_EACH(a, K_TRACK)
+        if (a->count > 0) unique_tracks++;
 
     /* rediscovery window: "not heard in a while", scaled to the log's span
      * (a third of it, clamped to 2..6 weeks) so the card works for a
@@ -3442,7 +4580,9 @@ static const char *card_title(int idx)
     switch (idx) {
     case CARD_MINUTES: return "Minutes listened";
     case CARD_PLAYS:   return "Tracks played";
+    case CARD_TOPARTIST: return "Your top artist";
     case CARD_ARTISTS: return "Top artists";
+    case CARD_TOPSONG: return "Your top song";
     case CARD_SONGS:   return "Top songs";
     case CARD_ALBUMS:  return "Top albums";
     case CARD_CLOCK:   return "Listening clock";
@@ -3450,6 +4590,7 @@ static const char *card_title(int idx)
     case CARD_SKIPS:   return "Skip report";
     case CARD_LOYAL:   return "Never skipped";
     case CARD_REDIS:   return "Remember these?";
+    case CARD_COMPARE: return "Year vs year";
     case CARD_HEAT:    return "Every day of it";
     case CARD_TYPE:    return "Listening type";
     default:           return "?";
@@ -3528,9 +4669,121 @@ static void set_help(const struct theme *th, const char *s)
 }
 
 /* title + list with sel highlighted; *top scrolls to keep sel in view */
+#ifdef SPUN_LOOKS
+/* ---- Settings, Pages, Achievements and Danger zone in Bold / Poster ----
+ * (inserted by v2_batch5_looks.py beside the Classic set_draw) */
+
+/* the highlighted row's help: up to 3 wrapped lines at the bottom */
+static void look_set_help(const struct look_pal *p, bool bold, const char *s)
+{
+    char ln[3][64];
+    int nl = 0, f = look_font[LF_S15];
+    while (*s == ' ') s++;
+    while (*s && nl < 3) {
+        int fit = 0, e = 0;
+        for (;;) {                       /* grow word by word */
+            while (s[e] == ' ') e++;
+            while (s[e] && s[e] != ' ') e++;
+            if (e >= (int)sizeof ln[0])
+                break;
+            rb->memcpy(ln[nl], s, e);
+            ln[nl][e] = '\0';
+            if (look_width(f, ln[nl]) > LCD_WIDTH - 32 && fit)
+                break;
+            fit = e;
+            if (!s[e])
+                break;
+        }
+        if (!fit)
+            break;
+        if (nl == 2 && s[fit])           /* out of lines: end with ".." */
+            look_fit(f, s, LCD_WIDTH - 32, ln[nl], sizeof ln[0]);
+        else {
+            rb->memcpy(ln[nl], s, fit);
+            ln[nl][fit] = '\0';
+        }
+        nl++;
+        s += fit;
+        while (*s == ' ') s++;
+    }
+    if (!nl)
+        return;
+    const int lh = 18, last = LCD_HEIGHT - 8;
+    int first = last - (nl - 1) * lh;
+    look_rect(16, first - 17, LCD_WIDTH - 32, 1,
+              bold ? LOOK_WHITE : p->pink, bold ? 40 : 60, 0, 0);
+    for (int i = 0; i < nl; i++)
+        look_text(f, 16, first + i * lh, ln[i],
+                  bold ? p->soft : blend565(p->bg, p->pink, 200));
+}
+
+/* one settings list in the active look; false = Classic */
+static bool look_set_draw(const struct theme *th, const char *title,
+                          const struct set_item *it, int n, int sel, int *top)
+{
+    if (spun_cfg.look == LOOK_CLASSIC || !look_fonts_ok((1u << LF_N) - 1))
+        return false;
+    struct look_pal p;
+    look_pal_theme(th, &p);
+    bool bold = spun_cfg.look == LOOK_BOLD;
+    bool footer = false;
+    for (int i = 0; i < n; i++)
+        if (it[i].help) footer = true;
+    int vis = footer ? 6 : 9;
+    if (sel < *top) *top = sel;
+    if (sel >= *top + vis) *top = sel - vis + 1;
+
+    if (bold) {
+        look_vgrad(p.g0[0], p.g0[1], p.g0[2], p.g1[0], p.g1[1], p.g1[2]);
+        look_glow(276, 30, 110, p.glow[0], p.glow[1], p.glow[2], 36);
+    } else {
+        post_fill(&p);
+        look_disc(312, -12, 58, p.shape, 256);
+    }
+    look_spaced(look_font[LF_B13], 16, 30, title, 2, bold ? p.accent : p.pink);
+
+    unsigned red = bold ? COL_DANGER : look_dark(COL_DANGER, 175);
+    int y = SET_TOP;
+    for (int i = *top; i < n && i < *top + vis; i++) {
+        if (it[i].gap && i != *top)
+            y += 4;
+        if (i == sel)
+            look_rect(10, y, LCD_WIDTH - 20, SET_ROW_H, it[i].danger ? red
+                      : (bold ? LOOK_WHITE : p.shape),
+                      it[i].danger ? 80 : (bold ? 40 : 100), 3, 3);
+        look_text(look_font[LF_S15], 18, y + 15, it[i].label,
+                  it[i].danger ? red : (bold ? p.ink : p.pink));
+        if (it[i].value) {
+            unsigned vc = it[i].danger ? red
+                        : it[i].dim ? (bold ? blend565(bold_at(&p, y), p.soft, 150)
+                                            : blend565(p.bg, p.pink, 140))
+                        : (bold ? p.accent : p.word);
+            int w = look_width(look_font[LF_B13], it[i].value);
+            look_text(look_font[LF_B13], LCD_WIDTH - 18 - w, y + 15, it[i].value, vc);
+        }
+        y += SET_ROW_H;
+    }
+    if (n > vis) {              /* slim scrollbar on the right edge */
+        int y0 = SET_TOP + 3, y1 = SET_TOP + vis * SET_ROW_H - 5;
+        int t0 = y0 + (y1 - y0) * *top / n;
+        int t1 = y0 + (y1 - y0) * (*top + vis) / n;
+        look_rect(LCD_WIDTH - 7, y0, 2, y1 - y0, bold ? LOOK_WHITE : p.pink,
+                  bold ? 40 : 50, 1, 1);
+        look_rect(LCD_WIDTH - 7, t0, 2, t1 - t0, bold ? p.accent : p.word, 256, 1, 1);
+    }
+    if (footer && sel >= 0 && sel < n && it[sel].help)
+        look_set_help(&p, bold, it[sel].help);
+    return true;
+}
+#endif /* SPUN_LOOKS */
+
 static void set_draw(const struct theme *th, const char *title,
                      const struct set_item *it, int n, int sel, int *top)
 {
+#ifdef SPUN_LOOKS
+    if (look_set_draw(th, title, it, n, sel, top))
+        return;
+#endif
     bool footer = false;
     for (int i = 0; i < n; i++)
         if (it[i].help) footer = true;
@@ -3579,7 +4832,7 @@ static void set_draw(const struct theme *th, const char *title,
 }
 
 enum set_row {
-    SR_OPEN, SR_SAVE, SR_PAGES,
+    SR_OPEN, SR_LOOK, SR_TRANS, SR_SAVE, SR_FAVS, SR_PAGES,
 #ifdef WRAPPED_WITH_ACH
     SR_ACH, SR_ORDER, SR_WATCH, SR_TEST,
     SR_DANGER, SR_WIPE, SR_RESET, SR_PURGE,
@@ -3661,9 +4914,24 @@ static int fill_main(struct set_item *it, int *row)
     int n = 0;
     SET_ADD(SR_OPEN, "Show stats for", open_v[spun_cfg.deck_open],
             open_h[spun_cfg.deck_open]);
+#ifdef SPUN_LOOKS
+    static const char * const look_v[LOOK_N] = { "Classic", "Bold", "Poster" };
+    static const char * const look_h[LOOK_N] = {
+        "The original Spun pages",
+        "Big type and charts on dark colours",
+        "Big type and shapes on light colours" };
+    SET_ADD(SR_LOOK, "Look", look_v[spun_cfg.look], look_h[spun_cfg.look]);
+    static const char * const trans_v[2] = { "Smooth", "Classic" };
+    SET_ADD(SR_TRANS, "Transitions", trans_v[spun_cfg.transition ? 1 : 0],
+            "How a page change looks");
+    it[n - 1].dim = spun_cfg.look == LOOK_CLASSIC;   /* Classic pages wipe */
+#endif
     if (!log_empty)
         SET_ADD(SR_SAVE, "Save all pages", NULL,
                 "Saves screenshots of all pages in /wrapped_cards");
+    if (!log_empty)
+        SET_ADD(SR_FAVS, "Favourites playlist", NULL,
+                "Saves your 100 most played songs as a playlist");
     SET_ADD(SR_PAGES, "Pages", ">", "Hide pages you dislike here");
 #ifdef WRAPPED_WITH_ACH
     SET_ADD(SR_ACH, "Achievements", ">", "Achievements/achwatch settings");
@@ -3679,7 +4947,7 @@ static int fill_pages(struct set_item *it, int *row)
     for (int i = 0; i < N_CARDS; i++) {
         if (!card_hideable(i))
             continue;
-        bool hid = card_hidden(i);
+        bool hid = card_user_hidden(i);
         SET_ADD(SR_PAGE0 + i, card_title(i), hid ? "Hidden" : "Shown", NULL);
         it[n - 1].dim = hid;
     }
@@ -3761,8 +5029,23 @@ static int set_act(int row)
         spun_cfg.deck_open = (spun_cfg.deck_open + 1) % OPEN_N;
         spun_cfg_save();
         break;
+    case SR_LOOK:
+#ifdef SPUN_LOOKS
+        spun_cfg.look = (spun_cfg.look + 1) % LOOK_N;
+        spun_cfg_save();
+#endif
+        break;
+    case SR_TRANS:
+#ifdef SPUN_LOOKS
+        spun_cfg.transition = spun_cfg.transition ? 0 : 1;
+        spun_cfg_save();
+#endif
+        break;
     case SR_SAVE:
         export_deck();
+        break;
+    case SR_FAVS:
+        fav_playlist();
         break;
     case SR_PAGES:
         r = set_menu(&set_theme, "PAGES", fill_pages, false, false);

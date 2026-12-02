@@ -28,7 +28,7 @@ static const struct ach_def ach_table[] = {
     { "First Note",             "listen for 1 minute",                    AM_MINUTES, 0, 1, TIER_GOLD },
     { "Sound Check",            "listen for 5 minutes",                   AM_MINUTES, 0, 5, TIER_GOLD },
     { "Warming Up",             "listen for 15 minutes",                  AM_MINUTES, 0, 15, TIER_GOLD },
-    { "Side A",                 "listen for 30 minutes - flip it over",   AM_MINUTES, 0, 30, TIER_GOLD },
+    { "Side A",                 "listen for 30 minutes, then flip it over",   AM_MINUTES, 0, 30, TIER_GOLD },
     { "Hour of Power",          "listen for 60 minutes",                  AM_MINUTES, 0, 60, TIER_GOLD },
     { "Double LP",              "listen for 120 minutes",                 AM_MINUTES, 0, 120, TIER_GOLD },
     { "Five Hour Groove",       "listen for 300 minutes",                 AM_MINUTES, 0, 300, TIER_GOLD },
@@ -49,8 +49,8 @@ static const struct ach_def ach_table[] = {
     { "One Hundred Grand",      "listen for 100,000 minutes",             AM_MINUTES, 0, 100000, TIER_VIO },
     { "Beyond the Charts",      "listen for 150,000 minutes",             AM_MINUTES, 0, 150000, TIER_EMBER },
     { "Halfway to Absurd",      "listen for 250,000 minutes",             AM_MINUTES, 0, 250000, TIER_EMBER },
-    { "Touch Grass",            "listen for 400,000 minutes - go outside", AM_MINUTES, ACH_SECRET, 400000, TIER_EMBER },
-    { "The Gladwell Line",      "listen for 600,000 min - 10,000 hours",  AM_MINUTES, ACH_SECRET, 600000, TIER_OMEGA },
+    { "Touch Grass",            "listen for 400,000 minutes, go outside", AM_MINUTES, ACH_SECRET, 400000, TIER_EMBER },
+    { "The Gladwell Line",      "listen for 600,000 min (10,000 hours)",  AM_MINUTES, ACH_SECRET, 600000, TIER_OMEGA },
     { "Heat Death of the iPod", "listen for 1,000,000 minutes",           AM_MINUTES, ACH_SECRET, 1000000, TIER_OMEGA },
 
     /* ---- PLAYS ---- */
@@ -88,7 +88,7 @@ static const struct ach_def ach_table[] = {
     { "Kiloskip",               "skip 1,000 tracks",                      AM_SKIPS, 0, 1000, TIER_GOLD },
     { "Commitment Issues",      "skip 2,500 tracks",                      AM_SKIPS, ACH_SECRET, 2500, TIER_ICE },
     { "Why Even Have a Library", "skip 10,000 tracks",                    AM_SKIPS, ACH_SECRET, 10000, TIER_VIO },
-    { "The Grand Refusal",      "skip 100,000 tracks - but why",          AM_SKIPS, ACH_SECRET, 100000, TIER_EMBER },
+    { "The Grand Refusal",      "skip 100,000 tracks, but why",          AM_SKIPS, ACH_SECRET, 100000, TIER_EMBER },
 
     /* ---- LIBRARY DEPTH ---- */
     { "Track One",              "play 1 distinct song",                   AM_UNIQ_TRACKS, 0, 1, TIER_GOLD },
@@ -286,7 +286,7 @@ static const struct ach_def ach_table[] = {
     { "Nine Hundred Minutes",   "listen 900 minutes in one day",          AM_DAY_MINS, 0, 900, TIER_ICE },
     { "Eighteen Hour Day",      "listen 1,080 minutes in one day",        AM_DAY_MINS, 0, 1080, TIER_ICE },
     { "Twenty Hour Bender",     "listen 1,200 minutes in one day",        AM_DAY_MINS, 0, 1200, TIER_VIO },
-    { "Midnight to Midnight",   "listen 1,440 min in one day - all of it", AM_DAY_MINS, ACH_SECRET, 1440, TIER_OMEGA },
+    { "Midnight to Midnight",   "listen 1,440 min in one day, all of it", AM_DAY_MINS, ACH_SECRET, 1440, TIER_OMEGA },
 
     /* ---- OBSESSION DAYS ---- */
     { "Triple Take",            "play one song 3 times in one day",       AM_TRACK_DAY, 0, 3, TIER_GOLD },
@@ -304,7 +304,7 @@ static const struct ach_def ach_table[] = {
     { "Decision Paralysis",     "skip 10 tracks in a row",                AM_SKIP_RUN, ACH_SECRET, 10, TIER_GOLD },
     { "Scorched Playlist",      "skip 20 tracks in a row",                AM_SKIP_RUN, ACH_SECRET, 20, TIER_GOLD },
     { "The Great Purge",        "skip 40 tracks in a row",                AM_SKIP_RUN, ACH_SECRET, 40, TIER_ICE },
-    { "Eighty and Nothing",     "skip 80 tracks in a row - just stop",    AM_SKIP_RUN, ACH_SECRET, 80, TIER_VIO },
+    { "Eighty and Nothing",     "skip 80 tracks in a row, just stop",    AM_SKIP_RUN, ACH_SECRET, 80, TIER_VIO },
 
     /* ---- FLOW STATE ---- */
     { "Letting It Ride",        "play 5 tracks without skipping",         AM_PLAY_RUN, 0, 5, TIER_GOLD },
@@ -331,7 +331,7 @@ static const struct ach_def ach_table[] = {
     { "GIGAWEEK",               "listen 5,760 minutes in one week",       AM_WEEK_MINS, 0, 5760, TIER_EMBER },
     { "OMEGAWEEK",              "listen 7,200 minutes in one week",       AM_WEEK_MINS, 0, 7200, TIER_OMEGA },
     { "Sleepless in Stereo",    "listen 8,640 minutes in one week",       AM_WEEK_MINS, ACH_SECRET, 8640, TIER_OMEGA },
-    { "THE ETERNAL WEEK",       "listen 10,080 minutes in one week - all", AM_WEEK_MINS, ACH_SECRET, 10080, TIER_OMEGA },
+    { "THE ETERNAL WEEK",       "listen 10,080 minutes in one week, all", AM_WEEK_MINS, ACH_SECRET, 10080, TIER_OMEGA },
 
     /* ---- SUPERWEEKS ---- */
     { "First Superweek",        "log 1 superweek (1,440+ min)",           AM_SUPERWEEKS, 0, 1, TIER_GOLD },

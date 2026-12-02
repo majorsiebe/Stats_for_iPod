@@ -1,8 +1,8 @@
 diff --git a/apps/playback.c b/apps/playback.c
-index 8102f8d917..75b7c924df 100644
+index 8102f8d917..e18a90189d 100644
 --- a/apps/playback.c
 +++ b/apps/playback.c
-@@ -365,6 +365,180 @@ static unsigned int position_key = 0;
+@@ -365,6 +365,240 @@ static unsigned int position_key = 0;
  static int playback_log_handle = 0; /* core_alloc handle for playback log buffer */
  #endif
  
@@ -14,6 +14,16 @@ index 8102f8d917..75b7c924df 100644
 + * only advanced when bytes actually reach the disk. */
 +static struct pbl_sig pbl_sig;
 +static bool pbl_sig_ready = false;
++/* bytes handed to write() since pbl_sig_begin(), not yet known to be on disk */
++static uint64_t pbl_pend_hash;
++static uint64_t pbl_pend_n;
++/* after an interrupted write: the record must be reloaded from disk (stale:
++ * a close of the log failed) or written out again (unsaved: a store failed) */
++static bool pbl_sig_stale = false;
++static bool pbl_sig_unsaved = false;
++/* the log has several writers: the playback thread (a finished track),
++ * shutdown, and plugins flushing it from their own threads */
++static struct mutex pbl_mutex SHAREDBSS_ATTR;
 +
 +/* a crash between the log write and the sig write can orphan at most one
 + * flush; anything bigger than that was not written by us */
@@ -25,11 +35,15 @@ index 8102f8d917..75b7c924df 100644
 +
 +static void pbl_sig_store(void)
 +{
-+    int fd = open(PBL_SIG_PATH, O_WRONLY|O_CREAT|O_TRUNC, 0666);
++    /* no O_TRUNC: an interrupted store must leave the old record, not an
++     * empty file (which the next boot reads as "signature deleted") */
++    pbl_sig_unsaved = true;      /* until proven otherwise: retried later */
++    int fd = open(PBL_SIG_PATH, O_WRONLY|O_CREAT, 0666);
 +    if (fd < 0)
 +        return;
-+    write(fd, &pbl_sig, sizeof(pbl_sig));
-+    close(fd);
++    bool ok = write(fd, &pbl_sig, sizeof(pbl_sig)) == (ssize_t)sizeof(pbl_sig);
++    if (close(fd) == 0 && ok)
++        pbl_sig_unsaved = false;
 +}
 +
 +/* hash bytes [skip, skip+want) of the family concatenation (numbered logs
@@ -170,20 +184,74 @@ index 8102f8d917..75b7c924df 100644
 +    pbl_sig_store();
 +}
 +
-+/* account for bytes that just hit the log file */
++/* The signature follows the log, never the other way round. write() only
++ * fills the file's sector cache; the bytes are on disk once close() has
++ * succeeded. Signing at write() left the signature AHEAD of the log when
++ * the write was lost (USB taking the disk during start-up, power loss), and
++ * the next boot called that tampering. Behind is harmless: a small unsigned
++ * tail, which pbl_sig_init() verifies and adopts. */
++static void pbl_sig_begin(void)
++{
++    pbl_pend_hash = pbl_sig.hash;
++    pbl_pend_n = 0;
++}
++
++/* account for bytes just handed to write() on the log file */
 +static void pbl_sig_extend(const void *data, size_t n)
 +{
 +    if (n == 0)
 +        return;
-+    pbl_sig.hash    = pbl_hash_step(pbl_sig.hash, data, n);
-+    pbl_sig.nbytes += n;
-+    pbl_sig_store();
++    pbl_pend_hash = pbl_hash_step(pbl_pend_hash, data, n);
++    pbl_pend_n   += n;
++}
++
++/* the log file was closed: sign what reached it, or forget it */
++static void pbl_sig_commit(bool on_disk)
++{
++    if (!on_disk) {
++        pbl_sig_stale = true;    /* unknown how much arrived */
++    } else if (pbl_pend_n) {
++        pbl_sig.hash    = pbl_pend_hash;
++        pbl_sig.nbytes += pbl_pend_n;
++        pbl_sig_store();
++    }
++    pbl_pend_n = 0;
++}
++
++/* After an interrupted write, bring the record back in line with the files
++ * as soon as the disk answers again. Also on a plain flush with nothing
++ * buffered: Spun flushes, then compares playback.sig with the log, and must
++ * not find these leftovers looking like tampering. */
++static void pbl_sig_catch_up(void)
++{
++    if (!pbl_sig_ready || (!pbl_sig_stale && !pbl_sig_unsaved))
++        return;
++    int fd = open(PLAYBACK_LOG_PATH, O_RDONLY);
++    if (fd < 0)
++        return;                  /* no disk (USB has it): next time */
++    close(fd);
++    if (pbl_sig_stale) {
++        /* reload the chain; pbl_sig_init adopts a verified unsigned tail */
++        pbl_sig_stale = false;
++        pbl_sig_ready = false;
++        pbl_sig_init();
++    } else {
++        pbl_sig_store();
++    }
 +}
 +
  /* Forward declarations */
  enum audio_start_playback_flags
  {
-@@ -1281,12 +1455,24 @@ void allocate_playback_log(void)
+@@ -1262,6 +1496,7 @@ void allocate_playback_log(void)
+     }
+ #endif
+ 
++    mutex_lock(&pbl_mutex);
+     while (1)
+     {
+         DEBUGF("Opening %s \n", PLAYBACK_LOG_PATH);
+@@ -1281,23 +1516,38 @@ void allocate_playback_log(void)
              }
              else
              {
@@ -204,18 +272,36 @@ index 8102f8d917..75b7c924df 100644
  #endif
 +                if (hlen >= (int)sizeof(hdr))
 +                    hlen = sizeof(hdr) - 1;
++                pbl_sig_begin();
 +                ssize_t wr = write(fd, hdr, hlen);
 +                if (wr > 0)
 +                    pbl_sig_extend(hdr, wr);
++                pbl_sig_commit(close(fd) == 0);
              }
-             close(fd);
+-            close(fd);
          }
-@@ -1354,12 +1540,16 @@ void add_playbacklog(struct mp3entry *id3)
+         break;
+     }
++    mutex_unlock(&pbl_mutex);
+ }
+ 
+-void add_playbacklog(struct mp3entry *id3)
++static void add_playbacklog_locked(struct mp3entry *id3)
+ {
+     if (!global_settings.playback_log)
+         return;
++    pbl_sig_catch_up();
+     unsigned long timestamp = 0;
+     ssize_t used = 0;
+ #if (CONFIG_STORAGE & STORAGE_ATA)
+@@ -1354,12 +1604,18 @@ void add_playbacklog(struct mp3entry *id3)
          {
              return; /* failure */
          }
 +        /* covers logging enabled at runtime (no boot init ran) */
++        pbl_sig_catch_up();      /* the disk answers now, if it did not above */
 +        pbl_sig_init();
++        pbl_sig_begin();
  #if (CONFIG_STORAGE & STORAGE_ATA)
          if (buf) /* we have a buffer allocd from core */
          {
@@ -228,7 +314,7 @@ index 8102f8d917..75b7c924df 100644
              buf[0] = '\0';
              core_put_data_pinned(buf);
          }
-@@ -1367,10 +1557,16 @@ void add_playbacklog(struct mp3entry *id3)
+@@ -1367,17 +1623,30 @@ void add_playbacklog(struct mp3entry *id3)
          if (id3)
          {
              /* we have the timestamp from when we tried to add to buffer */
@@ -245,7 +331,30 @@ index 8102f8d917..75b7c924df 100644
 +                pbl_sig_extend(entry, wr);
          }
  
-         close(fd);
+-        close(fd);
++        pbl_sig_commit(close(fd) == 0);
+         return;
+     }
+ }
+ 
++void add_playbacklog(struct mp3entry *id3)
++{
++    mutex_lock(&pbl_mutex);
++    add_playbacklog_locked(id3);
++    mutex_unlock(&pbl_mutex);
++}
++
+ /* Send track events that use a struct track_event for data */
+ static void send_track_event(unsigned int id, unsigned int flags,
+                              struct mp3entry *id3)
+@@ -4333,6 +4602,7 @@ void INIT_ATTR playback_init(void)
+ 
+     /* Initialize the track buffering system */
+     mutex_init(&id3_mutex);
++    mutex_init(&pbl_mutex);
+     track_list_init();
+     buffering_init();
+ #ifdef HAVE_CROSSFADE
 diff --git a/apps/plugin.c b/apps/plugin.c
 index 6c689b21e6..0d82873f29 100644
 --- a/apps/plugin.c
@@ -667,6 +776,38 @@ index 9a4446ef25..0588ff27b5 100644
      dc_lock_cache();
  
      /* mark the possible volumes as not mounted */
+diff --git a/firmware/export/config/ipod6g.h b/firmware/export/config/ipod6g.h
+index d1cb511bb5..0636cdfa24 100644
+--- a/firmware/export/config/ipod6g.h
++++ b/firmware/export/config/ipod6g.h
+@@ -136,7 +136,11 @@
+ #define HAVE_SW_POWEROFF
+ 
+ /* Buffer for plugins and codecs. */
++#ifdef SPUN_FULL                     /* Spun "full" build: 8 MiB for plugins */
++#define PLUGIN_BUFFER_SIZE  0x800000
++#else
+ #define PLUGIN_BUFFER_SIZE  0x200000 /* 2 MiB */
++#endif
+ #define CODEC_SIZE          0x100000 /* 1 MiB */
+ 
+ /* 6g has a standard battery of 550mAh, except for the thick 6g (2007 160gb)
+diff --git a/firmware/export/config/ipodvideo.h b/firmware/export/config/ipodvideo.h
+index 6ad0685e10..b4665725fb 100644
+--- a/firmware/export/config/ipodvideo.h
++++ b/firmware/export/config/ipodvideo.h
+@@ -92,7 +92,11 @@
+ #define CODEC_SIZE 0x100000
+ 
+ /* The number of bytes reserved for loadable plugins */
++#if defined(SPUN_FULL) && (MEMORYSIZE >= 64)   /* Spun "full" build, 64 MB models only */
++#define PLUGIN_BUFFER_SIZE 0x800000
++#else
+ #define PLUGIN_BUFFER_SIZE 0x80000
++#endif
+ 
+ /* Define this if you have the WM8758 audio codec */
+ #define HAVE_WM8758
 diff --git a/firmware/target/arm/ipod/video/lcd-video.c b/firmware/target/arm/ipod/video/lcd-video.c
 index 27d889aafa..cc7e6539f4 100644
 --- a/firmware/target/arm/ipod/video/lcd-video.c

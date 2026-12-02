@@ -15,7 +15,7 @@
 | 1 | **First Note** | listen for 1 minute |
 | 2 | **Sound Check** | listen for 5 minutes |
 | 3 | **Warming Up** | listen for 15 minutes |
-| 4 | **Side A** | listen for 30 minutes - flip it over |
+| 4 | **Side A** | listen for 30 minutes, then flip it over |
 | 5 | **Hour of Power** | listen for 60 minutes |
 | 6 | **Double LP** | listen for 120 minutes |
 | 7 | **Five Hour Groove** | listen for 300 minutes |
@@ -34,8 +34,8 @@
 | 20 | **One Hundred Grand** | listen for 100,000 minutes |
 | 21 | **Beyond the Charts** | listen for 150,000 minutes |
 | 22 | **Halfway to Absurd** | listen for 250,000 minutes |
-| 23 | **Touch Grass** | listen for 400,000 minutes - go outside *(secret)* |
-| 24 | **The Gladwell Line** | listen for 600,000 min - 10,000 hours *(secret)* |
+| 23 | **Touch Grass** | listen for 400,000 minutes, go outside *(secret)* |
+| 24 | **The Gladwell Line** | listen for 600,000 min (10,000 hours) *(secret)* |
 | 25 | **Heat Death of the iPod** | listen for 1,000,000 minutes *(secret)* |
 
 ### Plays
@@ -79,7 +79,7 @@
 | 55 | **Kiloskip** | skip 1,000 tracks |
 | 56 | **Commitment Issues** | skip 2,500 tracks *(secret)* |
 | 57 | **Why Even Have a Library** | skip 10,000 tracks *(secret)* |
-| 58 | **The Grand Refusal** | skip 100,000 tracks - but why *(secret)* |
+| 58 | **The Grand Refusal** | skip 100,000 tracks, but why *(secret)* |
 
 ### Library Depth
 
@@ -319,7 +319,7 @@
 | 225 | **Nine Hundred Minutes** | listen 900 minutes in one day |
 | 226 | **Eighteen Hour Day** | listen 1,080 minutes in one day |
 | 227 | **Twenty Hour Bender** | listen 1,200 minutes in one day |
-| 228 | **Midnight to Midnight** | listen 1,440 min in one day - all of it *(secret)* |
+| 228 | **Midnight to Midnight** | listen 1,440 min in one day, all of it *(secret)* |
 
 ### Obsession Days
 
@@ -343,7 +343,7 @@
 | 239 | **Decision Paralysis** | skip 10 tracks in a row *(secret)* |
 | 240 | **Scorched Playlist** | skip 20 tracks in a row *(secret)* |
 | 241 | **The Great Purge** | skip 40 tracks in a row *(secret)* |
-| 242 | **Eighty and Nothing** | skip 80 tracks in a row - just stop *(secret)* |
+| 242 | **Eighty and Nothing** | skip 80 tracks in a row, just stop *(secret)* |
 
 ### Flow State
 
@@ -376,7 +376,7 @@
 | 262 | **GIGAWEEK** | listen 5,760 minutes in one week |
 | 263 | **OMEGAWEEK** | listen 7,200 minutes in one week |
 | 264 | **Sleepless in Stereo** | listen 8,640 minutes in one week *(secret)* |
-| 265 | **THE ETERNAL WEEK** | listen 10,080 minutes in one week - all *(secret)* |
+| 265 | **THE ETERNAL WEEK** | listen 10,080 minutes in one week, all *(secret)* |
 
 ### Superweeks
 

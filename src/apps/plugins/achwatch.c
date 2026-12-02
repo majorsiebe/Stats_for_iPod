@@ -51,6 +51,7 @@ static void ach_time(unsigned long ts, bool valid_ts, unsigned secs, bool played
 #define EV_EXIT  MAKE_SYS_EVENT(SYS_EVENT_CLS_PRIVATE, 0xFF)
 #define EV_TRACK MAKE_SYS_EVENT(SYS_EVENT_CLS_PRIVATE, 0x01)
 #define EV_TEST  MAKE_SYS_EVENT(SYS_EVENT_CLS_PRIVATE, 0x02)
+#define EV_BOOT  MAKE_SYS_EVENT(SYS_EVENT_CLS_PRIVATE, 0x03)
 
 /* ACHWATCH_OFF_FLAG / ACHWATCH_TEST_REQ (wrapped_core.h): Spun's settings
  * page leaves them while we're paused; the root menu skips the boot
@@ -71,6 +72,12 @@ static struct {
 } gThread;
 
 static bool armed;
+/* The first read of the log runs on our thread, not in plugin_start(): the
+ * loader starts us at every boot and after every other plugin, and both
+ * used to wait for the whole read (11 s on a hard-disk iPod Video).
+ * reading: that read is under way; ready: it worked, the tables exist. */
+static volatile bool reading;
+static bool ready;
 
 /* which badges were already unlocked the last time we looked */
 static unsigned char was_unl[(sizeof(ach_table)/sizeof(ach_table[0]) + 7) / 8];
@@ -85,7 +92,7 @@ static bool rebase(void)
     if (!wrapped_load_data(false)) {
         /* "empty log" still leaves usable (zeroed) tables; only an
          * out-of-memory failure makes live counting impossible */
-        if (!t_track.items || !t_artist.items || !t_album.items || !days)
+        if (!ag_cap || !days)
             return false;
     }
     ach_eval();
@@ -248,7 +255,7 @@ static void process_track(const struct pend *t)
         if (t->el_ms >= 5000) {
             total_skips++;
             struct agg *a = htable_get(&t_track, title);
-            if (a) a->skips++;
+            if (a) ag_skip(a);
             ach_tally(t->ts, valid_ts, false, 0, artist, title);
         }
         /* not a play, but music was playing: its time counts */
@@ -294,13 +301,22 @@ static void watch_thread(void)
         case SYS_TIMEOUT:
             flush_toasts();
             break;
+        case EV_BOOT:
+            ready = rebase();   /* silent: this is not the menu's thread */
+            reading = false;
+            break;
         case EV_TRACK:
-            process_track(&pend_ring[ev.data & 3]);
+            if (ready)          /* no tables, nothing to count into */
+                process_track(&pend_ring[ev.data & 3]);
             break;
         case SYS_USB_CONNECTED:
             rb->usb_acknowledge(SYS_USB_CONNECTED_ACK, ev.data);
             break;
         case SYS_USB_DISCONNECTED: {
+            if (!ready) {       /* the first read failed: try again, quietly */
+                ready = rebase();
+                break;
+            }
             /* the logs may have changed on the PC; anything that unlocked
              * while mounted gets its toast - the one badge honestly earned
              * that way arrives green, with company */
@@ -320,6 +336,8 @@ static void watch_thread(void)
             break;
         }
         case EV_TEST: {
+            if (!ready)
+                break;
             /* every press counts (ev.data is the tick of the actual
              * button press, so queueing delays can't fake a burst) */
             long press = (long)ev.data;
@@ -373,7 +391,11 @@ static void watcher_stop(void)
 static int exit_tsr(bool reenter)
 {
     if (!reenter) {
-        /* another plugin needs the RAM; the loader brings us back after */
+        /* another plugin needs the RAM; the loader brings us back after.
+         * A first read still under way finishes first: cut short, it would
+         * be judged as a tampered log */
+        if (reading)
+            rb->splash(0, "Loading...");
         watcher_stop();
         return PLUGIN_TSR_SUSPEND;
     }
@@ -422,12 +444,13 @@ enum plugin_status plugin_start(const void *parameter)
         rb->remove(ACHWATCH_TEST_REQ);   /* only a pause carries requests */
 
     wrapped_font_init();          /* the toast banner draws with it */
-    if (!rebase()) {
-        rb->splash(HZ * 2, "Watcher: out of memory");
-        return PLUGIN_OK;
-    }
 
+    /* the log is read by our thread (EV_BOOT), as after a USB disconnect;
+     * tracks that finish meanwhile wait in the queue behind it */
+    ready = false;
+    reading = true;
     rb->queue_init(&gThread.queue, true);   /* true: receive SYS events */
+    rb->queue_post(&gThread.queue, EV_BOOT, 0);
     gThread.id = rb->create_thread(watch_thread, gThread.stack,
                                    sizeof(gThread.stack), 0, "achwatch"
                                    IF_PRIO(, PRIORITY_BACKGROUND)
